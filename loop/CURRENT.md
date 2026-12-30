@@ -1,32 +1,29 @@
 # Current Task
 
-## M1-1: 写 tools/rnnoise_pack.py，生成 standard（及可选 little）blob
+## M1-2: RnnoiseModel.cs 加载内嵌 blob 并校验
 
 ### 目标
-创建 Python 工具，将上游 C 源文件中的权重数组（78 MB 文本）转换为紧凑的二进制 blob，用于内嵌到 C# exe。
+创建 C# 类加载 DNNw 格式的权重 blob，验证完整性，暴露给后续 DSP 层使用。
 
 ### 验收标准
-- 工具能解析 src/rnnoise_data.c 和 src/rnnoise_data_little.c
-- 生成 rnnoise_standard.bin 和 rnnoise_little.bin
-- 数组尺寸/哈希与头文件一致
-- 标准模型约 3.4 MB，little 模型约 1.5 MB
+- 能加载 rnnoise_standard.bin
+- 能检测损坏文件并抛出异常
+- 暴露各层权重数组给 RnnoiseDenoiser
+- 加载测试通过
 
 ### 预计改动文件
-- 新增：tools/rnnoise_pack.py
-- 新增：Rnnoise/rnnoise_standard.bin（生成产物）
-- 新增：Rnnoise/rnnoise_little.bin（可选）
+- 新增：Rnnoise/RnnoiseModel.cs
+- 新增：Rnnoise/RnnoiseDenoiser.cs（骨架）
+- 新增：Rnnoise/RnnoiseRnn.cs（骨架）
 
 ### 风险
-- 上游权重文件格式是文本 C 数组，需要解析
-- 需要理解 DNNw blob 格式（write_weights.c）
+- DNNw 格式解析需要二进制读取
+- 需要处理 int8/float/int 混合类型
 
 ### 验收命令
 ```powershell
-# 运行转换工具
-python tools/rnnoise_pack.py
-# 验证输出
-Test-Path Rnnoise/rnnoise_standard.bin
-(Get-Item Rnnoise/rnnoise_standard.bin).Length
-# 验证哈希
-Get-FileHash Rnnoise/rnnoise_standard.bin -Algorithm SHA256
+# 编译测试
+& "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /platform:x64 /out:Rnnoise/TestLoader.exe Rnnoise/RnnoiseModel.cs Rnnoise/RnnoiseDenoiser.cs
+# 运行测试
+.\Rnnoise\TestLoader.exe
 ```

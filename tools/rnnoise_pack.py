@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 RNNoise weight packing tool.
 
@@ -138,7 +138,17 @@ def write_blob(arrays, output_path):
             data = arr['data']
             
             # Calculate block_size (padded to 64-byte boundary)
-            block_size = ((size + WEIGHT_BLOCK_SIZE - 1) // WEIGHT_BLOCK_SIZE) * WEIGHT_BLOCK_SIZE
+            # Calculate byte size based on type
+            if type_id == WEIGHT_TYPE_FLOAT:
+                byte_size = size * 4
+            elif type_id == WEIGHT_TYPE_INT:
+                byte_size = size * 4
+            elif type_id == WEIGHT_TYPE_INT8:
+                byte_size = size
+            else:
+                byte_size = size
+            # Calculate block_size (padded to 64-byte boundary)
+            block_size = ((byte_size + WEIGHT_BLOCK_SIZE - 1) // WEIGHT_BLOCK_SIZE) * WEIGHT_BLOCK_SIZE
             
             # Write header (64 bytes)
             # "DNNw" + version(4) + type(4) + size(4) + block_size(4) + name[44]
@@ -151,7 +161,18 @@ def write_blob(arrays, output_path):
             f.write(data)
             
             # Pad to block_size
-            padding = block_size - size
+            # Calculate byte size based on type
+            if type_id == WEIGHT_TYPE_FLOAT:
+                byte_size = size * 4
+            elif type_id == WEIGHT_TYPE_INT:
+                byte_size = size * 4
+            elif type_id == WEIGHT_TYPE_INT8:
+                byte_size = size
+            else:
+                byte_size = size
+            
+            # Pad to block_size
+            padding = block_size - byte_size
             if padding > 0:
                 f.write(b'\0' * padding)
 

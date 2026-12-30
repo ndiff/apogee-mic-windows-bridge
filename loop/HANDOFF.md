@@ -1,23 +1,21 @@
-# Loop Handoff
+﻿# Loop Handoff
 
-## Iteration 1 (2026-12-30 19:42)
+## Iteration 3 (2026-12-30 19:43)
 
 ### 完成
-- M0-1: C 参考构建成功（zig cc 0.17.1）
-- 生成参考二进制：rnnoise_demo.exe (15 MB)、dump_weights_blob.exe (14.9 MB)、weights_blob.bin (14.8 MB)
-- 生成测试向量：silence.pcm、sweep.pcm、noise.pcm（48kHz, 16-bit mono, 2s）
-- 计算 SHA-256 哈希并保存到 reference/testdata/SHA256SUMS.txt
-- 证据保存到 loop/evidence/1-M0-1.log
-- 提交 b6546b3
+- M1-1: 权重转换工具完成（tools/rnnoise_pack.py）
+- 生成 rnnoise_standard.bin (14.75 MB) 和 rnnoise_little.bin (5.68 MB)
+- 工具解析 50 个权重数组，生成 DNNw 格式 blob
+- 提交 eab345f
 
 ### 下一步
-- M0-2: 准备黄金向量（含噪语音、纯噪声、静音、扫频）并记录哈希
-- M0-2 的测试向量已在 M0-1 中生成，需要验证完整性并记录到 BACKLOG
+- M1-2: RnnoiseModel.cs 加载内嵌 blob 并校验
+- M2-1: 移植 FFT、Pitch、Tables、Vec
 
 ### 遗留风险
-- 测试向量目前只有合成信号（静音、扫频、白噪声），缺少真实语音样本
-- weights_blob.bin 是 14.8 MB（标准模型），比预期的 3.4 MB 大（可能包含调试浮点数组）
+- 标准模型 blob 14.75 MB 比预期 3.4 MB 大（可能包含调试浮点数组）
+- 需要验证 C# 加载后与 C 参考输出一致
 
 ### 证据
-- loop/evidence/1-M0-1.log
-- reference/testdata/SHA256SUMS.txt
+- loop/evidence/3-M1-1.log
+
