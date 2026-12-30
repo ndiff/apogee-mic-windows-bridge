@@ -11,12 +11,13 @@ legacy "Mac/iOS-only" **original Apogee MiC** (`VID_0C60&PID_000B`, firmware
 any custom kernel drivers. It also keeps the upstream support for the
 **MiC 96k** (`PID_001B`, `REV_0201`, 96 kHz).
 
-> This local copy is an adaptation of
+> This project is an adaptation of
 > [`Citizenyolo/apogee-mic-96k-windows-bridge`](https://github.com/Citizenyolo/apogee-mic-96k-windows-bridge)
-> (MIT, v1.0.0) for the original MiC. The pristine upstream snapshot is kept in
-> `../_upstream/`; the local code adds runtime sample-rate / subframe-width
-> detection so one binary serves both devices. See
-> [`../FINDINGS.md`](../FINDINGS.md) for the hardware evidence and port history.
+> (MIT, v1.0.0) for the original MiC. It adds runtime sample-rate /
+> subframe-width detection so one binary serves both devices, a pure C# port of
+> RNNoise noise suppression, and end-to-end runtime hardening. See
+> [`docs/TECHNICAL.md`](docs/TECHNICAL.md) for the hardware evidence and DSP
+> architecture, and [`NOTICE.md`](NOTICE.md) for upstream attribution.
 
 ## Verified on this machine (2026-12-30)
 
@@ -31,6 +32,13 @@ any custom kernel drivers. It also keeps the upstream support for the
 - Stability: 60 s continuous capture, 2,880,000 frames (48 kHz × 60 s) with
   **zero dropped frames**, peak -4.4 dBFS; bridge process ran from 08:47 to
   13:36 with no error entries in `%LocalAppData%\ApogeeMicBridge\bridge.log`.
+- **End-to-end acceptance (M7, 2026-12-30 23:37)**: independent line-by-line
+  review of the 1,698-line `ApogeeMicBridge.cs` (`PASS_WITH_NOTES`), 9 classes
+  of real runtime defects fixed and retested, 17/17 golden unit tests, 12/12
+  policy tests, 14/14 real WinForms tray-contract tests (`--uitest`), 10 s
+  `--selftest` (`GoodPkts=10208`, `ErrPkts=0`), 20 s live A/B (32.06 dB noise
+  reduction, 0 clipping), and real tray-GUI launch confirmed in
+  `bridge.log`. Full report: [`ACCEPTANCE-REPORT.md`](ACCEPTANCE-REPORT.md).
 
 ---
 
@@ -254,6 +262,9 @@ directly):
 
 # Denoise OFF comparison run (bypass path)
 .\ApogeeMicBridge.exe --selftest 22 --no-denoise
+
+# End-to-end tray menu / lifecycle contract test (14 checks, real USB/WASAPI)
+.\ApogeeMicBridge.exe --uitest
 ```
 
 ---
@@ -261,7 +272,8 @@ directly):
 ## AI Noise Suppression (RNNoise, optional)
 
 The single `ApogeeMicBridge.exe` embeds a faithful C# port of upstream
-[`rnnoise-research/rnnoise`](../../rnnoise-research) (Xiph RNNoise, standard
+[`rnnoise-research/rnnoise`](https://github.com/rnnoise-research/rnnoise)
+(Xiph RNNoise, standard
 weights `rnnoise_standard.bin`, 11,890,048 B, SHA-256 verified on load):
 FFT / pitch / band features → sparse GRU + dense DNN → spectral gain →
 overlap-add synthesis, 480 samples (10 ms) per frame.
@@ -294,7 +306,22 @@ overlap-add synthesis, 480 samples (10 ms) per frame.
 For the full design, ADRs and evidence, see
 [`docs/RNNOISE-DESIGN.md`](docs/RNNOISE-DESIGN.md),
 [`loop/DECISIONS.md`](loop/DECISIONS.md) and
-[`FINAL-REPORT.md`](FINAL-REPORT.md).
+[`FINAL-REPORT.md`](FINAL-REPORT.md), plus the final app-level
+[`ACCEPTANCE-REPORT.md`](ACCEPTANCE-REPORT.md).
+
+---
+
+## Releases & Version History
+
+- **v1.1.0** (2026-12-30): RNNoise C# port (standard 48 kHz model embedded in
+  the single exe, tray toggle, bypass unchanged bit-for-bit at non-48 kHz),
+  M5-2/M7 runtime hardening (worker recovery, lifecycle locking, COM cleanup,
+  WASAPI format diagnostics, thread-safe logging, packet validation, tray
+  menu sync), `--uitest` contract mode, and complete acceptance evidence.
+  Download `ApogeeMicBridge.exe` from the
+  [v1.1.0 release](https://github.com/ndiff/apogee-mic-windows-bridge/releases/tag/v1.1.0).
+- **v1.0.0** (2026-12-30): initial original-MiC (`PID_000B`) WinUSB → VB-CABLE
+  bridge, dual-device 48/96 kHz support.
 
 ---
 
@@ -311,7 +338,13 @@ For the full design, ADRs and evidence, see
 │   └── apogee_mic.ico          # Multi-size (16–256px) rounded-square Apogee icon
 ├── docs/
 │   ├── TECHNICAL.md            # USB descriptor hex dump, bug analysis & DSP architecture
-│   └── RNNOISE-DESIGN.md       # RNNoise C→C# port design, milestones & test plan
+│   ├── RNNOISE-DESIGN.md       # RNNoise C→C# port design, milestones & test plan
+│   └── SELF-DEV-LOOP.md        # Self-development loop protocol
+├── loop/                       # Milestone state, ADRs, backlog & raw evidence
+├── ACCEPTANCE-REPORT.md        # M7 whole-app code review + runtime acceptance
+├── FINAL-REPORT.md             # M0–M6 RNNoise port report & evidence
+├── NOTICE.md                   # Upstream attribution (CitizenYolo, RNNoise)
+├── LICENSE                     # MIT License
 ├── tools/
 │   ├── ApogeeMicPoc.cs         # Minimal WinUSB → WAV capture PoC tool
 │   ├── CableRecord.cs          # WASAPI capture tool (RMS report + WAV) for acceptance tests
@@ -324,8 +357,6 @@ For the full design, ADRs and evidence, see
 │   ├── run_live_compare.ps1    # Full live A/B capture + analysis driver
 │   ├── run_selftest.ps1        # 10 s / N s selftest with accurate CPU measurement
 │   └── cpu_probe.py            # Independent GetProcessTimes CPU cross-check
-├── NOTICE.md                   # Upstream attribution (CitizenYolo, MIT)
-├── LICENSE                     # MIT License
 └── README.md
 ```
 

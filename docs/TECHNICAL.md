@@ -5,11 +5,11 @@
 This document has two layers. **Sections 1–4 are the upstream
 `Citizenyolo/apogee-mic-96k-windows-bridge` (v1.0.0) notes for the MiC 96k
 (`PID_001B`, `REV_0201`, 96 kHz)**, preserved verbatim except for corrections
-explicitly marked *CORRECTED* below. The pristine upstream copy is kept in
-`../../_upstream/`. The local build additionally supports the **original
+explicitly marked *CORRECTED* below (upstream:
+<https://github.com/Citizenyolo/apogee-mic-96k-windows-bridge>). The local
+build additionally supports the **original
 MiC** (`PID_000B`, `REV_0202`, friendly name `MiC`), verified on this
-machine on 2026-12-30. Facts established by local measurement (see
-`../../FINDINGS.md`, Rounds 12–20):
+machine on 2026-12-30. Facts established by local measurement:
 
 - Native stream: **48,000 Hz, 4-byte subframes, EP 0x82, MaxPkt = 192
   bytes/ms** (`48 samples/ms × 1 channel × 4 bytes`). 192 bytes/ms is

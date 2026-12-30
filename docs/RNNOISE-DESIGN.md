@@ -1,8 +1,8 @@
 # RNNoise 实时降噪接入设计（草案 v0.1）
 
 - 日期：2026-12-30
-- 状态：调研完成，设计待评审；尚未修改任何产品代码
-- 依据：`../rnnoise-research/FINDINGS.md`（上游源码、模型尺寸、性能实测、现有管线行号）
+- 状态：已实现并完成 M0–M7 验收（见 `ACCEPTANCE-REPORT.md`）；本节保留原始设计记录
+- 依据：上游 [`rnnoise-research/rnnoise`](https://github.com/rnnoise-research/rnnoise)（源码、模型尺寸、性能实测、现有管线行号）
 - 目标：在 `ApogeeMicBridge.exe` 内加入可开关的 RNNoise 实时降噪，保持**单 exe、零新增运行时依赖、仅用系统自带 csc 构建**，不改变 USB 采集与 VB-Cable 路由方式。
 
 ---

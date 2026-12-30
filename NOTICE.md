@@ -13,13 +13,16 @@ The local changes in this repository extend the upstream bridge to the
 **original Apogee MiC** (`VID_0C60&PID_000B&REV_0202`, 48 kHz, 4-byte
 subframes, 24-in-32): runtime sample-rate/subframe-width detection,
 rate-scaled startup muting, FIR gating, lane-statistics-based MSB/LSB
-alignment, and the `tools/` diagnostics.
+alignment, the `tools/` diagnostics, and M7 runtime hardening
+(worker recovery, lifecycle locking, COM cleanup, WASAPI format diagnostics,
+thread-safe logging, packet validation, tray menu sync, `--uitest`).
 
 The `Rnnoise/` directory contains a C# port of the standard RNNoise model
 and algorithms from **rnnoise-research/rnnoise** (Xiph.Org Foundation /
 Jean-Marc Valin / Mozilla / Amazon, BSD-3-Clause; see
-`../rnnoise-research/rnnoise/COPYING`), with weights embedded in the
-single executable. Golden test vectors were produced from that C reference.
+[`Rnnoise/LICENSE-rnnoise.txt`](Rnnoise/LICENSE-rnnoise.txt)), with weights
+embedded in the single executable. Golden test vectors were produced from
+that C reference.
 
 The upstream license terms remain in force for the derived code; this
 repository adds no further restrictions.

@@ -3,7 +3,8 @@
 - 日期：2026-12-30
 - 仓库：`D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-windows-bridge`（分支 `feat/rnnoise`）
 - 硬件：初代 Apogee MiC `USB\VID_0C60&PID_000B&REV_0202`（48 kHz，24-in-32 MSB 对齐，EP 0x82，WinUSB + VB-CABLE）
-- 参照：`../rnnoise-research`（上游 `rnnoise-research/rnnoise`，MIT）
+- 参照：上游 [`rnnoise-research/rnnoise`](https://github.com/rnnoise-research/rnnoise)（BSD-3-Clause，许可见 `Rnnoise/LICENSE-rnnoise.txt`）
+- 后续：本报告覆盖 M0–M6；**M7 整体验收与运行时缺陷修复见 [`ACCEPTANCE-REPORT.md`](ACCEPTANCE-REPORT.md)**，对应发布版本 v1.1.0。
 
 ## 1. 目标与结论
 
@@ -68,9 +69,10 @@
 ```powershell
 cd D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-windows-bridge
 .\build.ps1 -IncludeTests                       # 编译单 exe + 单元测试
-.\Rnnoise\TestLoader.exe unit Rnnoise\rnnoise_standard.bin ..\rnnoise-research\reference\testdata
+.\Rnnoise\TestLoader.exe unit Rnnoise\rnnoise_standard.bin <path-to-rnnoise-c-reference>\reference\testdata
 .\tools\BridgePolicyTest.exe                    # 12 项旁路策略
 python tools\check_bypass.py                    # 45 条旁路语句逐位一致
+.ApogeeMicBridge.exe --uitest                   # 14 项真实 WinForms 托盘契约测试
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_selftest.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_live_compare.ps1
 python tools\cpu_probe.py 10                    # 独立 CPU 探针

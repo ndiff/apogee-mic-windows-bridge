@@ -3,7 +3,7 @@
 - 日期：2026-12-30
 - 适用项目：`apogee-mic-windows-bridge`
 - 目标：让本地大模型代理按 `docs/RNNOISE-DESIGN.md` 自主完成 RNNoise 实时降噪的移植、集成、验证与文档，**中途不需要用户干预**，并且每一轮都有可检查的证据、可回滚的提交和明确的停止条件。
-- 配套：`docs/RNNOISE-DESIGN.md`（做什么）、`../rnnoise-research/FINDINGS.md`（事实依据）、`../rnnoise-research/benchmark.cs`（性能实测）。
+- 配套：`docs/RNNOISE-DESIGN.md`（做什么）、`README.md` 与 `ACCEPTANCE-REPORT.md`（事实依据与验收结果）。
 
 ---
 
