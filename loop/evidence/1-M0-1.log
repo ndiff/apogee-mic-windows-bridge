@@ -1,0 +1,21 @@
+﻿# M0-1: C reference build evidence
+Date: 2026-12-30 19:42:38
+Compiler: python -m ziglang cc 0.17.1 (ziglang 0.17.1)
+Source: xiph/rnnoise @ 70f1d256acd4b34a572f999a05c87bf00b67730d
+Build command: python -m ziglang cc -O2 -Iinclude -Isrc -o reference/rnnoise_demo.exe src/denoise.c src/rnn.c src/nnet.c src/nnet_default.c src/pitch.c src/kiss_fft.c src/rnnoise_data.c src/rnnoise_tables.c src/parse_lpcnet_weights.c src/celt_lpc.c examples/rnnoise_demo.c -lm
+
+Reference binaries:
+- reference/rnnoise_demo.exe: 15060992 bytes
+- reference/dump_weights_blob.exe: 14976512 bytes
+- reference/weights_blob.bin: 14831480 bytes
+
+Test vectors (48kHz, 16-bit mono, 2 seconds):
+noise.pcm: EB2A0FA1A26A3F008D1F92DBC6FED7FC001FBAD2517DDFD52D5BCC20811B5787
+noise_out.pcm: 8C45168BDB413C33989D8B0A3EAEB0BAED841430C79E66CBF0D35AB40C8CDD61
+silence.pcm: EA0787F65F73B0013D03B359490E3125211B28AD5C1502FFB1544C0DED4192F5
+silence_out.pcm: 3FABEB6A00C1CE71D6D5EB117FA3CDB4A88CD5FB30E1476DBD2DEE0EE4D6D7E4
+sweep.pcm: 40CA2619C0F0B502CD0CEBFC07C07794238D4CD633CC575B1DCEA4D48FB304CA
+sweep_out.pcm: 3C6C9E164E4DAB24D86F881912422A5AE56C15685E6552CE8947A0B729A6F28B
+weights_blob.bin: E5EDCC6176B783D4C7CF91EB7041C3431794C421EA68423017C4CB2DA2477511
+rnnoise_demo.exe: B666C60BE2C3C6D009FE254FE097B09DB22DE030CDFC0C583E30F5E310776F06
+dump_weights_blob.exe: 17D941EE4F451AE09E2051B5E794A4CBE6789D0C1D5DF2C14E9C4FE8DA906CF9
