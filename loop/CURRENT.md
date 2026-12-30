@@ -1,30 +1,32 @@
 # Current Task
 
-## M0-1: 获得 C 参考构建与 weights_blob.bin
+## M1-1: 写 tools/rnnoise_pack.py，生成 standard（及可选 little）blob
 
 ### 目标
-编译上游 xiph/rnnoise 的 C 代码，生成参考二进制（rnnoise_demo.exe）和权重 blob（weights_blob.bin），作为后续纯 C# 移植的独立 oracle。
+创建 Python 工具，将上游 C 源文件中的权重数组（78 MB 文本）转换为紧凑的二进制 blob，用于内嵌到 C# exe。
 
 ### 验收标准
-- 参考 exe 能运行并产出输出（对 48 kHz 16-bit mono PCM 输入）
-- weights_blob.bin 生成成功
-- 记录编译器版本、构建命令、输出哈希
+- 工具能解析 src/rnnoise_data.c 和 src/rnnoise_data_little.c
+- 生成 rnnoise_standard.bin 和 rnnoise_little.bin
+- 数组尺寸/哈希与头文件一致
+- 标准模型约 3.4 MB，little 模型约 1.5 MB
 
 ### 预计改动文件
-- 无产品代码改动
-- 新增：rnnoise-research/reference/ 目录（C 参考构建产物）
+- 新增：tools/rnnoise_pack.py
+- 新增：Rnnoise/rnnoise_standard.bin（生成产物）
+- 新增：Rnnoise/rnnoise_little.bin（可选）
 
 ### 风险
-- 本机无 gcc/clang/cl，需尝试 zig cc（pip install ziglang）或 MSYS2
-- 若全部失败，记录阻塞并继续做不依赖 C 参考的任务（M1-1 权重转换）
+- 上游权重文件格式是文本 C 数组，需要解析
+- 需要理解 DNNw blob 格式（write_weights.c）
 
 ### 验收命令
 ```powershell
-# 尝试 zig cc
-python -m pip install ziglang
-python -m ziglang cc --version
-# 若成功，编译上游
-cd rnnoise-research/rnnoise
-python -m ziglang cc -O2 -o reference/rnnoise_demo.exe src/*.c examples/rnnoise_demo.c -lm
-# 若失败，尝试 MSYS2 或其他方案
+# 运行转换工具
+python tools/rnnoise_pack.py
+# 验证输出
+Test-Path Rnnoise/rnnoise_standard.bin
+(Get-Item Rnnoise/rnnoise_standard.bin).Length
+# 验证哈希
+Get-FileHash Rnnoise/rnnoise_standard.bin -Algorithm SHA256
 ```

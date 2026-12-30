@@ -1,0 +1,9 @@
+﻿# M1-1: Weight packing evidence
+Date: 2026-12-30 19:43:29
+Tool: tools/rnnoise_pack.py
+Input: ../rnnoise-research/rnnoise/src/rnnoise_data.c, rnnoise_data_little.c
+
+rnnoise_standard.bin: 14751747 bytes, SHA256: F79E1CC369FBC548E82A1C18D29C8ECE413930B9FFB42B002D68015E8BAC7305
+
+rnnoise_little.bin: 5683203 bytes, SHA256: 5A30D4A940F2EA6A01B9A9206C3215562D9860A64E08740F111A9C664FB9E229
+
