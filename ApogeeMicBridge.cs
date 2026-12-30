@@ -447,6 +447,7 @@ namespace ApogeeMicBridge
             _ring.Clear();
             Interlocked.Exchange(ref _goodPackets, 0);
             Interlocked.Exchange(ref _errPackets, 0);
+            Interlocked.Exchange(ref _denoiseFrames, 0);
             _state = BridgeState.WaitingForMic;
             _statusDetail = "Starting...";
 
@@ -1021,6 +1022,14 @@ namespace ApogeeMicBridge
             }
         }
 
+        private static float ClampF(float f)
+        {
+            if (float.IsNaN(f)) return 0f;
+            if (f > 1.0f) return 1.0f;
+            if (f < -1.0f) return -1.0f;
+            return f;
+        }
+
         private void WasapiRenderLoop()
         {
             uint taskIdx = 0;
@@ -1195,15 +1204,19 @@ namespace ApogeeMicBridge
                             adjust = Math.Max(0.995, Math.Min(1.005, adjust));
                             double step = baseRatio * adjust;
 
-                            bool denoiseNow = _denoiseEnabled && stage != null;
+                            bool denoiseNow = _denoiseEnabled && stage != null && _targetSampleRate == 48000;
                             if (denoiseNow != lastDenoise)
                             {
                                 // Toggle (or first use) resets the denoiser state and output FIFO.
                                 stage.Reset();
+                                phase = 0.0;
+                                integral = 0.0;
                                 lastDenoise = denoiseNow;
                             }
 
                             if (denoiseNow)
+                            {
+                            try
                             {
                                 // ── RNNoise branch: resample into 480-sample frames, denoise, drain FIFO ──
                                 int toGenerate = (int)framesToWrite - stage.Available;
@@ -1225,11 +1238,12 @@ namespace ApogeeMicBridge
                                     {
                                         int i0 = (int)phase;
                                         double frac = phase - i0;
-                                    float s0 = _ring.Peek(i0);
-                                    float s1 = _ring.Peek(i0 + 1);
-                                    // _ring stores normalized [-1,1] floats; RNNoise expects
-                                    // int16-scale float samples (as rnnoise_process_frame in C).
-                                    fin[n] = (float)((s0 + (s1 - s0) * frac) * 32768.0f);
+                                        float s0 = _ring.Peek(i0);
+                                        float s1 = _ring.Peek(i0 + 1);
+                                        // _ring stores normalized [-1,1] floats; RNNoise expects
+                                        // int16-scale float samples (as rnnoise_process_frame in C).
+                                        float v16 = (float)((s0 + (s1 - s0) * frac) * 32768.0f);
+                                        fin[n] = float.IsNaN(v16) ? 0f : Math.Max(-32768f, Math.Min(32767f, v16));
                                         phase += step;
                                         int adv = (int)phase;
                                         if (adv > 0)
@@ -1247,7 +1261,7 @@ namespace ApogeeMicBridge
                                     int idx = 0;
                                     for (uint f = 0; f < framesToWrite; f++)
                                     {
-                                        float val = mono[f] * (1.0f / 32768.0f);
+                                        float val = ClampF(mono[f] * (1.0f / 32768.0f));
                                         for (int c = 0; c < outCh; c++) outFloats[idx++] = val;
                                     }
                                     Marshal.Copy(outFloats, 0, pData, (int)(framesToWrite * outCh));
@@ -1267,6 +1281,18 @@ namespace ApogeeMicBridge
                                     renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
                                     continue;
                                 }
+                            }
+                            catch (Exception ex)
+                            {
+                                // Never let a DSP/buffer error kill the real-time WASAPI render thread.
+                                _log("Denoise render error, falling back to silence: " + ex.Message);
+                                renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
+                                primed = false;
+                                phase = 0.0;
+                                integral = 0.0;
+                                stage.Reset();
+                                continue;
+                            }
                             }
                             else
                             {

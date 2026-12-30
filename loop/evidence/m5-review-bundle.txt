@@ -1,0 +1,1358 @@
+你是独立严苛的 C# / 音频 DSP / 实时 WASAPI 审查员。只审查、不改任何文件。
+下面会附上**逐字原文**（带真实行号），严禁凭印象编造代码或行号；每条问题必须引用原文中确实存在的行号和片段。
+
+重点回答并给出文件:行号证据：
+1. 降噪 ON/OFF 切换是否保证旁路零改动、无残留延迟/旧帧污染？首帧 480 样本零填充引入多少延迟？Reset 是否清除全部状态？
+2. 是否还有标度/饱和/溢出/clipping/除零/负数索引/缓冲区越界风险？特别检查 int16 与 24-in-32 路径下 32768.0f 与 1/32768.0f 的往返，以及限幅、增益对输入超过 ±1.0 的处理。
+3. 实时回调中是否有可能阻塞或抛异常（DenoiseStage、WASAPI、托盘 UI 同步、_ring 溢出/欠载、refill 失败）？CPU 数据是否可信、是否满足 ≤5% 单核算力？
+4. M5-1 现场证据是否足以支撑「宽带噪声降噪 ≥10 dB、无爆音/断流、语音段 VAD 正常触发」？指出证据缺口或反例（例如 tone_12_14 衰减 18.59 dB、dropouts_100ms=2、ambient 段 -144 dBFS）。
+5. 单元测试/策略测试/bypass 证明是否有漏测或自欺（例如只检查字符串、未覆盖非 48 kHz 的 _ring 行为）？列出按严重性排序的具体问题清单（Critical / Major / Minor），每条给最小修复建议。
+
+用中文输出，结论明确（PASS / CONDITIONAL / FAIL），不要泛泛而谈。
+
+===== ACTUAL FILE CONTENTS (verbatim; line numbers are real) =====
+
+----- ApogeeMicBridge.cs:365-460 -----
+365:         // Original MiC (PID_000B) vs MiC 96k (PID_001B): sample rate / subframe
+366:         // width is detected at runtime from bytesPerPkt (see DetectMicFormat);
+367:         // default assumed 48 kHz until the first transfer reports otherwise.
+368:         private volatile int _micSampleRate = 48000;
+369:         private const double STARTUP_MUTE_SECONDS = 0.015; // 15 ms to suppress 0xFF startup frames
+370: 
+371:         private readonly FloatRingBuffer _ring = new FloatRingBuffer(65536);
+372:         private readonly Action<string> _log;
+373:         private Thread _usbThread;
+374:         private Thread _renderThread;
+375:         private volatile bool _running;
+376:         private volatile bool _micActive;
+377:         private volatile float _gainLinear = 1.0f;
+378:         private volatile float _peakLevel;
+379:         private volatile int _targetSampleRate = 48000;
+380:         private volatile string _cableName = "CABLE Input";
+381:         private volatile BridgeState _state = BridgeState.Stopped;
+382:         private volatile string _statusDetail = "Stopped";
+383:         // RNNoise AI noise suppression (render thread only touches the stage;
+384:         // the menu thread only flips the volatile flag / reads the model).
+385:         private readonly RnnoiseModel _denoiseModel;
+386:         private volatile bool _denoiseEnabled = true;
+387:         private long _denoiseFrames;
+388:         private long _goodPackets;
+389:         private long _errPackets;
+390: 
+391:         public BridgeState State { get { return _state; } }
+392:         public string StatusDetail { get { return _statusDetail; } }
+393:         public float PeakDb
+394:         {
+395:             get
+396:             {
+397:                 float p = _peakLevel;
+398:                 return p > 1e-6f ? (float)(20.0 * Math.Log10(p)) : -120.0f;
+399:             }
+400:         }
+401:         public int TargetSampleRate { get { return _targetSampleRate; } }
+402:         // Detected native rate of the connected MiC (PID_000B original: 48000;
+403:         // PID_001B MiC 96k: 96000). Before detection, assumes 48000.
+404:         public int MicSampleRate { get { return _micSampleRate; } }
+405:         public long GoodPackets { get { return Interlocked.Read(ref _goodPackets); } }
+406:         public long ErrorPackets { get { return Interlocked.Read(ref _errPackets); } }
+407:         public bool DenoiseAvailable { get { return _denoiseModel != null; } }
+408:         public bool DenoiseEnabled { get { return _denoiseEnabled; } set { _denoiseEnabled = value; } }
+409:         public long DenoiseFrames { get { return Interlocked.Read(ref _denoiseFrames); } }
+410:         public bool DenoiseActive { get { return _denoiseEnabled && _denoiseModel != null && _targetSampleRate == 48000; } }
+411:         public string DenoiseStatusText
+412:         {
+413:             get
+414:             {
+415:                 if (_denoiseModel == null) return "Denoise N/A (model unavailable)";
+416:                 if (_targetSampleRate != 48000) return "Denoise N/A (48 kHz only)";
+417:                 return _denoiseEnabled ? "Denoise ON" : "Denoise OFF";
+418:             }
+419:         }
+420: 
+421:         public float GainDb
+422:         {
+423:             get { return (float)(20.0 * Math.Log10(_gainLinear)); }
+424:             set { _gainLinear = (float)Math.Pow(10.0, value / 20.0); }
+425:         }
+426: 
+427:         public AudioBridgeEngine(Action<string> logger)
+428:         {
+429:             _log = logger ?? (s => { });
+430:             try
+431:             {
+432:                 _denoiseModel = RnnoiseModel.LoadFromResource("rnnoise_standard.bin");
+433:                 _log("Denoise model loaded: standard (" + _denoiseModel.ArrayCount + " arrays)");
+434:             }
+435:             catch (Exception ex)
+436:             {
+437:                 _denoiseModel = null;
+438:                 _log("Denoise model load failed, running bypass only: " + ex.Message);
+439:             }
+440:         }
+441: 
+442:         public void Start()
+443:         {
+444:             if (_running) return;
+445:             _running = true;
+446:             _micActive = false;
+447:             _ring.Clear();
+448:             Interlocked.Exchange(ref _goodPackets, 0);
+449:             Interlocked.Exchange(ref _errPackets, 0);
+450:             _state = BridgeState.WaitingForMic;
+451:             _statusDetail = "Starting...";
+452: 
+453:             _usbThread = new Thread(UsbCaptureLoop) { IsBackground = true, Name = "ApogeeUsbCapture", Priority = ThreadPriority.Highest };
+454:             _renderThread = new Thread(WasapiRenderLoop) { IsBackground = true, Name = "WasapiRender", Priority = ThreadPriority.Highest };
+455:             _renderThread.SetApartmentState(ApartmentState.MTA);
+456: 
+457:             _usbThread.Start();
+458:             _renderThread.Start();
+459:         }
+460: 
+
+----- ApogeeMicBridge.cs:860-960 -----
+860: 
+861:                                         for (int p = 0; p < PKTS_PER_XFER; p++)
+862:                                         {
+863:                                             var pd = x.GetPacket(p);
+864:                                             if (pd.Status == 0 && pd.Length >= 4 && pd.Offset + pd.Length <= x.BufLen)
+865:                                             {
+866:                                                 Interlocked.Increment(ref _goodPackets);
+867:                                                 int len = (int)pd.Length;
+868:                                                 Marshal.Copy(IntPtr.Add(x.BufPtr, (int)pd.Offset), pktBytes, 0, len);
+869:                                                 if (micIs24In32 && !laneStatsDone)
+870:                                                 {
+871:                                                     for (int s = 0; s + 3 < len; s += 4)
+872:                                                     {
+873:                                                         if (pktBytes[s] != 0) nonZeroLane0++;
+874:                                                         if (pktBytes[s + 3] != 0x00 && pktBytes[s + 3] != 0xFF) nonSignLane3++;
+875:                                                     }
+876:                                                     if (nonZeroLane0 + nonSignLane3 >= 64)
+877:                                                     {
+878:                                                         isLsbAligned = (nonZeroLane0 > 0 && nonSignLane3 == 0);
+879:                                                         laneStatsDone = true;
+880:                                                         _log("24-in-32 alignment: " + (isLsbAligned ? "LSB-aligned (bytes 0..2)" : "MSB-aligned (bytes 1..3)"));
+881:                                                     }
+882:                                                 }
+883:                                                 int samples = len / micBytesPerSample;
+884:                                                 for (int s = 0; s < samples; s++)
+885:                                                 {
+886:                                                     int o = s * micBytesPerSample;
+887:                                                     float sample;
+888:                                                     if (startupRemaining > 0)
+889:                                                     {
+890:                                                         startupRemaining--;
+891:                                                         sample = 0f;
+892:                                                     }
+893:                                                     else if (micBytesPerSample == 2)
+894:                                                     {
+895:                                                         int v = pktBytes[o] | (pktBytes[o + 1] << 8);
+896:                                                         if ((v & 0x8000) != 0) v |= unchecked((int)0xFFFF0000);
+897:                                                         sample = v * (1.0f / 32768.0f);
+898:                                                     }
+899:                                                     else if (micBytesPerSample == 3)
+900:                                                     {
+901:                                                         int v = pktBytes[o] | (pktBytes[o + 1] << 8) | (pktBytes[o + 2] << 16);
+902:                                                         if ((v & 0x800000) != 0) v |= unchecked((int)0xFF000000);
+903:                                                         sample = v * (1.0f / 8388608.0f);
+904:                                                     }
+905:                                                     else if (isLsbAligned)
+906:                                                     {
+907:                                                         int v = pktBytes[o] | (pktBytes[o + 1] << 8) | (pktBytes[o + 2] << 16);
+908:                                                         if ((v & 0x800000) != 0) v |= unchecked((int)0xFF000000);
+909:                                                         sample = v * (1.0f / 8388608.0f);
+910:                                                     }
+911:                                                     else
+912:                                                     {
+913:                                                         // 24-bit signed MSB-aligned in 4-byte container
+914:                                                         // (bytes 1,2,3; byte 0 == 0x00). v is the 24-bit
+915:                                                         // value shifted left by 8, so divide by 2^31
+916:                                                         // (equiv. to val / 2^23 on the unshifted value).
+917:                                                         int v = (pktBytes[o + 1] << 8) | (pktBytes[o + 2] << 16) | (pktBytes[o + 3] << 24);
+918:                                                         sample = v * (1.0f / 2147483648.0f);
+919:                                                     }
+920: 
+921:                                                     // Apply gentle anti-alias LPF when downsampling to <= 48 kHz
+922:                                                     float outS;
+923:                                                     if (doAntiAlias)
+924:                                                     {
+925:                                                         h6 = h5; h5 = h4; h4 = h3; h3 = h2; h2 = h1; h1 = h0; h0 = sample;
+926:                                                         outS = C0 * (h0 + h6) + C1 * (h1 + h5) + C2 * (h2 + h4) + C3 * h3;
+927:                                                     }
+928:                                                     else
+929:                                                     {
+930:                                                         outS = sample;
+931:                                                     }
+932: 
+933:                                                     // Gain + soft limiter above 0.90
+934:                                                     outS *= gain;
+935:                                                     if (outS > 0.90f) outS = 0.90f + 0.10f * (float)Math.Tanh((outS - 0.90f) * 10.0f);
+936:                                                     else if (outS < -0.90f) outS = -0.90f + 0.10f * (float)Math.Tanh((outS + 0.90f) * 10.0f);
+937: 
+938:                                                     float abs = Math.Abs(outS);
+939:                                                     if (abs > localPeak) localPeak = abs;
+940:                                                     if (++peakCounter >= 4800) // ~50 ms meter decay
+941:                                                     {
+942:                                                         _peakLevel = localPeak;
+943:                                                         localPeak = 0f;
+944:                                                         peakCounter = 0;
+945:                                                     }
+946: 
+947:                                                     _ring.Push(outS);
+948:                                                 }
+949:                                             }
+950:                                             else if (pd.Status != 0)
+951:                                             {
+952:                                                 Interlocked.Increment(ref _errPackets);
+953:                                             }
+954:                                         }
+955:                                     }
+956: 
+957:                                     // Re-submit immediately
+958:                                     if (_running)
+959:                                     {
+960:                                         x.Reset();
+
+----- ApogeeMicBridge.cs:1135-1345 -----
+1135:                         float[] mono = new float[bufFrames];
+1136:                         bool lastDenoise = false;
+1137: 
+1138:                         while (_running)
+1139:                         {
+1140:                             uint wr = NativeMethods.WaitForSingleObject(hEvent, 200);
+1141:                             if (!_running) break;
+1142:                             if (wr == NativeMethods.WAIT_TIMEOUT) continue;
+1143: 
+1144:                             uint padding;
+1145:                             hr = audioClient.GetCurrentPadding(out padding);
+1146:                             if (hr != 0)
+1147:                             {
+1148:                                 _log("WASAPI device lost (0x" + hr.ToString("X8") + "), reopening...");
+1149:                                 break;
+1150:                             }
+1151: 
+1152:                             uint framesToWrite = bufFrames - padding;
+1153:                             if (framesToWrite == 0) continue;
+1154: 
+1155:                             IntPtr pData;
+1156:                             hr = renderClient.GetBuffer(framesToWrite, out pData);
+1157:                             if (hr != 0)
+1158:                             {
+1159:                                 _log("WASAPI GetBuffer failed: 0x" + hr.ToString("X8"));
+1160:                                 break;
+1161:                             }
+1162: 
+1163:                             int avail = _ring.Available;
+1164:                             if (!_micActive || (!primed && avail < (int)TARGET_FILL))
+1165:                             {
+1166:                                 renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
+1167:                                 if (stage != null) stage.Reset();
+1168:                                 if (!_micActive)
+1169:                                 {
+1170:                                     primed = false;
+1171:                                     phase = 0.0;
+1172:                                     integral = 0.0;
+1173:                                 }
+1174:                                 continue;
+1175:                             }
+1176: 
+1177:                             primed = true;
+1178:                             _state = BridgeState.Streaming;
+1179:                             _statusDetail = string.Format("Live: MiC ({0} Hz) -> {1} ({2} Hz)", _micSampleRate, _cableName, outRate);
+1180: 
+1181:                             // If ring buffer drifted wildly (e.g. wakeup spike), snap back to target fill
+1182:                             if (avail > 14400) // safety net: only reached on wild drift
+1183:                             {
+1184:                                 _ring.Consume(avail - (int)TARGET_FILL);
+1185:                                 avail = _ring.Available;
+1186:                                 phase = 0.0;
+1187:                                 integral = 0.0;
+1188:                                 if (stage != null) stage.Reset();
+1189:                             }
+1190: 
+1191:                             // Smooth PI clock-drift controller (keeps buffer centered around TARGET_FILL)
+1192:                             double error = avail - TARGET_FILL;
+1193:                             integral = Math.Max(-40000.0, Math.Min(40000.0, integral + error * 0.0005));
+1194:                             double adjust = 1.0 + (error * 0.0000025) + (integral * 0.0000001);
+1195:                             adjust = Math.Max(0.995, Math.Min(1.005, adjust));
+1196:                             double step = baseRatio * adjust;
+1197: 
+1198:                             bool denoiseNow = _denoiseEnabled && stage != null;
+1199:                             if (denoiseNow != lastDenoise)
+1200:                             {
+1201:                                 // Toggle (or first use) resets the denoiser state and output FIFO.
+1202:                                 stage.Reset();
+1203:                                 lastDenoise = denoiseNow;
+1204:                             }
+1205: 
+1206:                             if (denoiseNow)
+1207:                             {
+1208:                                 // ── RNNoise branch: resample into 480-sample frames, denoise, drain FIFO ──
+1209:                                 int toGenerate = (int)framesToWrite - stage.Available;
+1210:                                 int chunks = toGenerate > 0 ? (toGenerate + DenoiseStage.FrameSize - 1) / DenoiseStage.FrameSize : 0;
+1211:                                 int neededD = (int)Math.Ceiling(chunks * DenoiseStage.FrameSize * step) + 2;
+1212:                                 if (avail < neededD)
+1213:                                 {
+1214:                                     // Underrun: silence, re-prime and reset the denoiser (same policy as bypass)
+1215:                                     renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
+1216:                                     primed = false;
+1217:                                     phase = 0.0;
+1218:                                     stage.Reset();
+1219:                                     continue;
+1220:                                 }
+1221:                                 for (int c = 0; c < chunks; c++)
+1222:                                 {
+1223:                                     float[] fin = stage.InputFrame;
+1224:                                     for (int n = 0; n < DenoiseStage.FrameSize; n++)
+1225:                                     {
+1226:                                         int i0 = (int)phase;
+1227:                                         double frac = phase - i0;
+1228:                                     float s0 = _ring.Peek(i0);
+1229:                                     float s1 = _ring.Peek(i0 + 1);
+1230:                                     // _ring stores normalized [-1,1] floats; RNNoise expects
+1231:                                     // int16-scale float samples (as rnnoise_process_frame in C).
+1232:                                     fin[n] = (float)((s0 + (s1 - s0) * frac) * 32768.0f);
+1233:                                         phase += step;
+1234:                                         int adv = (int)phase;
+1235:                                         if (adv > 0)
+1236:                                         {
+1237:                                             phase -= adv;
+1238:                                             _ring.Consume(adv);
+1239:                                         }
+1240:                                     }
+1241:                                     stage.ProcessFrame();
+1242:                                     Interlocked.Increment(ref _denoiseFrames);
+1243:                                 }
+1244:                                 stage.Read(mono, 0, (int)framesToWrite);
+1245:                                 if (isFloat && outBits == 32)
+1246:                                 {
+1247:                                     int idx = 0;
+1248:                                     for (uint f = 0; f < framesToWrite; f++)
+1249:                                     {
+1250:                                         float val = mono[f] * (1.0f / 32768.0f);
+1251:                                         for (int c = 0; c < outCh; c++) outFloats[idx++] = val;
+1252:                                     }
+1253:                                     Marshal.Copy(outFloats, 0, pData, (int)(framesToWrite * outCh));
+1254:                                 }
+1255:                                 else if (!isFloat && outBits == 16)
+1256:                                 {
+1257:                                     int idx = 0;
+1258:                                     for (uint f = 0; f < framesToWrite; f++)
+1259:                                     {
+1260:                                         short s16 = (short)Math.Max(-32767, Math.Min(32767, (int)Math.Round(mono[f])));
+1261:                                         for (int c = 0; c < outCh; c++) outPcm16[idx++] = s16;
+1262:                                     }
+1263:                                     Marshal.Copy(outPcm16, 0, pData, (int)(framesToWrite * outCh));
+1264:                                 }
+1265:                                 else
+1266:                                 {
+1267:                                     renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
+1268:                                     continue;
+1269:                                 }
+1270:                             }
+1271:                             else
+1272:                             {
+1273:                             // ── original bypass path, unchanged ──
+1274:                             int needed = (int)Math.Ceiling(framesToWrite * step) + 2;
+1275:                             if (avail < needed)
+1276:                             {
+1277:                                 // Brief underrun: output silence and re-prime
+1278:                                 renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
+1279:                                 primed = false;
+1280:                                 phase = 0.0;
+1281:                                 continue;
+1282:                             }
+1283: 
+1284:                             int consumed = 0;
+1285:                             if (isFloat && outBits == 32)
+1286:                             {
+1287:                                 int idx = 0;
+1288:                                 for (uint f = 0; f < framesToWrite; f++)
+1289:                                 {
+1290:                                     int i0 = (int)phase;
+1291:                                     double frac = phase - i0;
+1292:                                     float s0 = _ring.Peek(i0);
+1293:                                     float s1 = _ring.Peek(i0 + 1);
+1294:                                     float val = (float)(s0 + (s1 - s0) * frac);
+1295: 
+1296:                                     for (int c = 0; c < outCh; c++) outFloats[idx++] = val;
+1297: 
+1298:                                     phase += step;
+1299:                                     int adv = (int)phase;
+1300:                                     if (adv > 0)
+1301:                                     {
+1302:                                         consumed += adv;
+1303:                                         phase -= adv;
+1304:                                         _ring.Consume(adv);
+1305:                                     }
+1306:                                 }
+1307:                                 Marshal.Copy(outFloats, 0, pData, (int)(framesToWrite * outCh));
+1308:                             }
+1309:                             else if (!isFloat && outBits == 16)
+1310:                             {
+1311:                                 int idx = 0;
+1312:                                 for (uint f = 0; f < framesToWrite; f++)
+1313:                                 {
+1314:                                     int i0 = (int)phase;
+1315:                                     double frac = phase - i0;
+1316:                                     float s0 = _ring.Peek(i0);
+1317:                                     float s1 = _ring.Peek(i0 + 1);
+1318:                                     float val = (float)(s0 + (s1 - s0) * frac);
+1319:                                     short s16 = (short)Math.Max(-32767, Math.Min(32767, (int)(val * 32767.0f)));
+1320: 
+1321:                                     for (int c = 0; c < outCh; c++) outPcm16[idx++] = s16;
+1322: 
+1323:                                     phase += step;
+1324:                                     int adv = (int)phase;
+1325:                                     if (adv > 0)
+1326:                                     {
+1327:                                         consumed += adv;
+1328:                                         phase -= adv;
+1329:                                         _ring.Consume(adv);
+1330:                                     }
+1331:                                 }
+1332:                                 Marshal.Copy(outPcm16, 0, pData, (int)(framesToWrite * outCh));
+1333:                             }
+1334:                             else
+1335:                             {
+1336:                                 renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
+1337:                                 continue;
+1338:                             }
+1339:                             }
+1340: 
+1341:                             renderClient.ReleaseBuffer(framesToWrite, 0);
+1342:                         }
+1343: 
+1344:                         audioClient.Stop();
+1345:                     }
+
+----- ApogeeMicBridge.cs:1415-1500 -----
+1415:             var menu = new ContextMenuStrip();
+1416:             _miStatus = new ToolStripMenuItem("Status: Starting...") { Enabled = false };
+1417:             _miToggle = new ToolStripMenuItem("Pause Mic Bridge", null, OnToggleClick);
+1418: 
+1419:             var miGain = new ToolStripMenuItem("Digital Gain");
+1420:             _miGain0 = new ToolStripMenuItem("0 dB (Default)", null, (s, e) => SetGain(0f)) { Checked = true };
+1421:             _miGain6 = new ToolStripMenuItem("+6 dB", null, (s, e) => SetGain(6f));
+1422:             _miGain12 = new ToolStripMenuItem("+12 dB", null, (s, e) => SetGain(12f));
+1423:             miGain.DropDownItems.AddRange(new ToolStripItem[] { _miGain0, _miGain6, _miGain12 });
+1424:             _miDenoise = new ToolStripMenuItem("AI Noise Suppression (RNNoise)", null, OnToggleDenoise)
+1425:             {
+1426:                 Checked = _engine.DenoiseEnabled && _engine.DenoiseAvailable,
+1427:                 Enabled = _engine.DenoiseAvailable
+1428:             };
+1429: 
+1430:             _miAutostart = new ToolStripMenuItem("Start with Windows", null, OnToggleAutostart) { Checked = IsAutostartEnabled() };
+1431:             var miOpenLog = new ToolStripMenuItem("Open Log", null, (s, e) => { try { Process.Start("notepad.exe", _logPath); } catch { } });
+1432:             var miExit = new ToolStripMenuItem("Exit", null, OnExitClick);
+1433: 
+1434:             menu.Items.AddRange(new ToolStripItem[] {
+1435:                 _miStatus,
+1436:                 new ToolStripSeparator(),
+1437:                 _miToggle,
+1438:                 miGain,
+1439:                 _miDenoise,
+1440:                 new ToolStripSeparator(),
+1441:                 _miAutostart,
+1442:                 miOpenLog,
+1443:                 new ToolStripSeparator(),
+1444:                 miExit
+1445:             });
+1446: 
+1447:             _trayIcon = new NotifyIcon
+1448:             {
+1449:                 Icon = _iconOrange,
+1450:                 Text = "Apogee MiC Bridge - Starting...",
+1451:                 ContextMenuStrip = menu,
+1452:                 Visible = true
+1453:             };
+1454:             _trayIcon.DoubleClick += OnToggleClick;
+1455: 
+1456:             _engine.Start();
+1457: 
+1458:             _uiTimer = new System.Windows.Forms.Timer { Interval = 250 };
+1459:             _uiTimer.Tick += OnUiTick;
+1460:             _uiTimer.Start();
+1461:         }
+1462: 
+1463:         private void Log(string msg)
+1464:         {
+1465:             try
+1466:             {
+1467:                 string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + msg;
+1468:                 File.AppendAllText(_logPath, line + Environment.NewLine);
+1469:             }
+1470:             catch { }
+1471:         }
+1472: 
+1473:         private void SetGain(float db)
+1474:         {
+1475:             _engine.GainDb = db;
+1476:             _miGain0.Checked = Math.Abs(db - 0f) < 0.1f;
+1477:             _miGain6.Checked = Math.Abs(db - 6f) < 0.1f;
+1478:             _miGain12.Checked = Math.Abs(db - 12f) < 0.1f;
+1479:             Log("Digital gain set to +" + db + " dB");
+1480:         }
+1481: 
+1482:         private void OnToggleDenoise(object sender, EventArgs e)
+1483:         {
+1484:             bool enable = !_engine.DenoiseEnabled;
+1485:             _engine.DenoiseEnabled = enable;
+1486:             _miDenoise.Checked = enable && _engine.DenoiseAvailable;
+1487:             Log(enable ? "Denoise enabled (standard model)" : "Denoise disabled");
+1488:         }
+1489: 
+1490:         private void OnToggleClick(object sender, EventArgs e)
+1491:         {
+1492:             if (_engine.State == BridgeState.Stopped)
+1493:             {
+1494:                 _engine.Start();
+1495:                 _miToggle.Text = "Pause Mic Bridge";
+1496:             }
+1497:             else
+1498:             {
+1499:                 _engine.Stop();
+1500:                 _miToggle.Text = "Resume Mic Bridge";
+
+----- Rnnoise/DenoiseStage.cs:1-92 -----
+1: using System;
+2: 
+3: namespace Rnnoise
+4: {
+5:     /// <summary>
+6:     /// Streaming adapter used inside the WASAPI render thread: accumulates
+7:     /// exactly 480 input samples, runs one RNNoise frame and exposes the
+8:     /// denoised samples through an output FIFO so any framesToWrite (not just
+9:     /// multiples of 480) can be served without allocating.
+10:     /// Not thread-safe; owned by the render thread only.
+11:     /// </summary>
+12:     public sealed class DenoiseStage : IDisposable
+13:     {
+14:         public const int FrameSize = 480;
+15:         private const int DefaultCapacity = 4096; // > any realistic WASAPI bufFrames + one frame
+16: 
+17:         private readonly RnnoiseDenoiser _denoiser;
+18:         private readonly float[] _inputFrame = new float[FrameSize];
+19:         private readonly float[] _outputFrame = new float[FrameSize];
+20:         private readonly float[] _fifo;
+21:         private int _head;  // read position
+22:         private int _count; // samples available
+23: 
+24:         public DenoiseStage(RnnoiseModel model)
+25:             : this(model, DefaultCapacity)
+26:         {
+27:         }
+28: 
+29:         public DenoiseStage(RnnoiseModel model, int capacity)
+30:         {
+31:             if (model == null) throw new ArgumentNullException("model");
+32:             if (capacity < FrameSize * 2) throw new ArgumentOutOfRangeException("capacity");
+33:             _denoiser = new RnnoiseDenoiser(model);
+34:             _fifo = new float[capacity];
+35:         }
+36: 
+37:         /// <summary>Samples currently readable from the FIFO.</summary>
+38:         public int Available { get { return _count; } }
+39: 
+40:         /// <summary>Preallocated 480-sample input frame; write samples here then call ProcessFrame().</summary>
+41:         public float[] InputFrame { get { return _inputFrame; } }
+42: 
+43:         /// <summary>VAD probability returned by the most recent ProcessFrame().</summary>
+44:         public float LastVad { get; private set; }
+45: 
+46:         /// <summary>Clears the FIFO, the partial input frame and the denoiser state.</summary>
+47:         public void Reset()
+48:         {
+49:             _head = 0;
+50:             _count = 0;
+51:             _denoiser.Reset();
+52:             LastVad = 0f;
+53:         }
+54: 
+55:         /// <summary>Runs RNNoise on InputFrame and pushes 480 denoised samples into the FIFO.</summary>
+56:         public void ProcessFrame()
+57:         {
+58:             if (_count + FrameSize > _fifo.Length)
+59:                 throw new InvalidOperationException("DenoiseStage FIFO overflow (read before generating more frames)");
+60:             LastVad = _denoiser.ProcessFrame(_inputFrame, _outputFrame);
+61:             int tail = (_head + _count) % _fifo.Length;
+62:             for (int i = 0; i < FrameSize; i++)
+63:             {
+64:                 _fifo[tail] = _outputFrame[i];
+65:                 tail++;
+66:                 if (tail == _fifo.Length) tail = 0;
+67:             }
+68:             _count += FrameSize;
+69:         }
+70: 
+71:         /// <summary>Copies count samples out of the FIFO. Caller must ensure Available &gt;= count.</summary>
+72:         public void Read(float[] dest, int destOffset, int count)
+73:         {
+74:             if (count < 0 || count > _count) throw new ArgumentOutOfRangeException("count");
+75:             int head = _head;
+76:             int cap = _fifo.Length;
+77:             for (int i = 0; i < count; i++)
+78:             {
+79:                 dest[destOffset + i] = _fifo[head];
+80:                 head++;
+81:                 if (head == cap) head = 0;
+82:             }
+83:             _head = head;
+84:             _count -= count;
+85:         }
+86: 
+87:         public void Dispose()
+88:         {
+89:             _denoiser.Dispose();
+90:         }
+91:     }
+92: }
+
+----- Rnnoise/Denoise.cs:1-90 -----
+1: using System;
+2: 
+3: namespace Rnnoise
+4: {
+5:     /// <summary>
+6:     /// Faithful port of RNNoise's denoise.c (float build): biquad high-pass,
+7:     /// STFT analysis, band features, pitch search, pitch filter, gain
+8:     /// smoothing and overlap-add synthesis. One call to ProcessFrame handles
+9:     /// exactly 480 samples at 48 kHz mono. Input/output are int16-scale
+10:     /// floats (as in the C reference); output lags input by one frame.
+11:     /// </summary>
+12:     public sealed class RnnoiseDenoiser : IDisposable
+13:     {
+14:         public const int FrameSize = 480;
+15:         public const int WindowSize = 960;
+16:         public const int FreqSize = 481;
+17:         public const int NBands = 32;
+18:         public const int NFeatures = 65;
+19:         public const int PitchMinPeriod = 60;
+20:         public const int PitchMaxPeriod = 768;
+21:         public const int PitchFrameSize = 960;
+22:         public const int PitchBufSize = 1728;
+23: 
+24:         private static readonly float[] a_hp = { -1.99599f, 0.99600f };
+25:         private static readonly float[] b_hp = { -2f, 1f };
+26:         private static readonly float DctScale = (float)Math.Sqrt(2.0 / 22.0);
+27: 
+28:         private readonly RnnoiseModel _model;
+29:         private bool _disposed;
+30: 
+31:         // ---- DenoiseState (zero-initialised, like memset(st,0,sizeof(*st))) ----
+32:         private readonly float[] _analysisMem = new float[FrameSize];
+33:         private readonly float[] _synthesisMem = new float[FrameSize];
+34:         private readonly float[] _pitchBuf = new float[PitchBufSize];
+35:         private readonly float[] _memHpX = new float[2];
+36:         private int _lastPeriod;
+37:         private float _lastGain;
+38:         private readonly Cpx[] _delayedX = new Cpx[FreqSize];
+39:         private readonly Cpx[] _delayedP = new Cpx[FreqSize];
+40:         private readonly float[] _delayedEx = new float[NBands];
+41:         private readonly float[] _delayedEp = new float[NBands];
+42:         private readonly float[] _delayedExp = new float[NBands];
+43:         private readonly float[] _lastg = new float[NBands];
+44:         private readonly RnnState _rnn = new RnnState();
+45: 
+46:         // ---- reusable work buffers (contents are always overwritten per frame) ----
+47:         private readonly Cpx[] _X = new Cpx[FreqSize];
+48:         private readonly Cpx[] _P = new Cpx[FreqSize];
+49:         private readonly float[] _x = new float[FrameSize];
+50:         private readonly float[] _Ex = new float[NBands];
+51:         private readonly float[] _Ep = new float[NBands];
+52:         private readonly float[] _Exp = new float[NBands];
+53:         private readonly float[] _features = new float[NFeatures];
+54:         private readonly float[] _g = new float[NBands];
+55:         private readonly float[] _gf = new float[FreqSize];
+56:         private readonly float[] _p = new float[WindowSize];
+57:         private readonly float[] _pitchLocal = new float[PitchBufSize >> 1];
+58:         private readonly float[] _ly = new float[NBands];
+59:         private readonly Cpx[] _fftIn = new Cpx[WindowSize];
+60:         private readonly Cpx[] _fftOut = new Cpx[WindowSize];
+61:         private readonly float[] _tmpX = new float[WindowSize];
+62: 
+63:         public RnnoiseDenoiser(RnnoiseModel model)
+64:         {
+65:             if (model == null) throw new ArgumentNullException("model");
+66:             _model = model;
+67:             Reset();
+68:         }
+69: 
+70:         /// <summary>Zero all state, equivalent to a fresh rnnoise_create().</summary>
+71:         public void Reset()
+72:         {
+73:             Array.Clear(_analysisMem, 0, _analysisMem.Length);
+74:             Array.Clear(_synthesisMem, 0, _synthesisMem.Length);
+75:             Array.Clear(_pitchBuf, 0, _pitchBuf.Length);
+76:             Array.Clear(_memHpX, 0, _memHpX.Length);
+77:             _lastPeriod = 0;
+78:             _lastGain = 0;
+79:             Array.Clear(_delayedX, 0, _delayedX.Length);
+80:             Array.Clear(_delayedP, 0, _delayedP.Length);
+81:             Array.Clear(_delayedEx, 0, _delayedEx.Length);
+82:             Array.Clear(_delayedEp, 0, _delayedEp.Length);
+83:             Array.Clear(_delayedExp, 0, _delayedExp.Length);
+84:             Array.Clear(_lastg, 0, _lastg.Length);
+85:             _rnn.Reset();
+86:         }
+87: 
+88:         private static void ComputeBandEnergy(float[] bandE, Cpx[] X)
+89:         {
+90:             int[] e = Tables.Eband20ms;
+
+----- tools/BridgePolicyTest.cs:1-80 -----
+1: // Offline policy test for M4-2: model availability, 48 kHz gating, toggle
+2: // status text, and DenoiseStage underrun/overflow/reset guards.
+3: // Compiled by build.ps1 -IncludeTests with ApogeeMicBridge.cs + Rnnoise sources.
+4: using System;
+5: using System.Reflection;
+6: using Rnnoise;
+7: 
+8: namespace BridgePolicyTest
+9: {
+10:     static class Program
+11:     {
+12:         private static int _failed;
+13: 
+14:         private static void Check(string name, bool ok, string detail)
+15:         {
+16:             Console.WriteLine((ok ? "PASS" : "FAIL") + " | " + name + " | " + detail);
+17:             if (!ok) _failed++;
+18:         }
+19: 
+20:         private static void SetField(object obj, string name, object value)
+21:         {
+22:             FieldInfo f = typeof(ApogeeMicBridge.AudioBridgeEngine).GetField(name,
+23:                 BindingFlags.Instance | BindingFlags.NonPublic);
+24:             if (f == null) throw new Exception("missing field " + name);
+25:             f.SetValue(obj, value);
+26:         }
+27: 
+28:         static int Main()
+29:         {
+30:             Console.WriteLine("== M4-2 bridge policy tests ==");
+31:             var eng = new ApogeeMicBridge.AudioBridgeEngine(null);
+32:             Check("embedded model loaded", eng.DenoiseAvailable, "DenoiseAvailable=" + eng.DenoiseAvailable);
+33:             Check("denoise enabled by default", eng.DenoiseEnabled, "DenoiseEnabled=" + eng.DenoiseEnabled);
+34: 
+35:             SetField(eng, "_targetSampleRate", 48000);
+36:             Check("48 kHz active ON", eng.DenoiseActive && eng.DenoiseStatusText == "Denoise ON",
+37:                 eng.DenoiseStatusText + " active=" + eng.DenoiseActive);
+38:             eng.DenoiseEnabled = false;
+39:             Check("48 kHz toggle OFF", !eng.DenoiseActive && eng.DenoiseStatusText == "Denoise OFF",
+40:                 eng.DenoiseStatusText + " active=" + eng.DenoiseActive);
+41:             eng.DenoiseEnabled = true;
+42:             Check("48 kHz toggle back ON", eng.DenoiseActive && eng.DenoiseStatusText == "Denoise ON",
+43:                 eng.DenoiseStatusText);
+44: 
+45:             SetField(eng, "_targetSampleRate", 44100);
+46:             Check("44.1 kHz bypass gating", !eng.DenoiseActive && eng.DenoiseStatusText == "Denoise N/A (48 kHz only)",
+47:                 eng.DenoiseStatusText + " active=" + eng.DenoiseActive);
+48:             SetField(eng, "_targetSampleRate", 96000);
+49:             Check("96 kHz bypass gating", !eng.DenoiseActive && eng.DenoiseStatusText == "Denoise N/A (48 kHz only)",
+50:                 eng.DenoiseStatusText + " active=" + eng.DenoiseActive);
+51:             SetField(eng, "_targetSampleRate", 48000);
+52: 
+53:             SetField(eng, "_denoiseModel", null);
+54:             Check("missing model → bypass", !eng.DenoiseAvailable && !eng.DenoiseActive &&
+55:                 eng.DenoiseStatusText == "Denoise N/A (model unavailable)", eng.DenoiseStatusText);
+56: 
+57:             // DenoiseStage guards
+58:             var model = RnnoiseModel.LoadFromResource("rnnoise_standard.bin");
+59:             var stage = new DenoiseStage(model, 960);
+60:             bool threwShortRead = false;
+61:             try { stage.Read(new float[10], 0, 10); } catch (ArgumentOutOfRangeException) { threwShortRead = true; }
+62:             Check("FIFO underrun read rejected", threwShortRead, "Read(10) on empty FIFO throws");
+63:             stage.ProcessFrame();
+64:             stage.ProcessFrame();
+65:             stage.Read(new float[960], 0, 960);
+66:             Check("FIFO exact drain", stage.Available == 0, "Available=" + stage.Available);
+67:             bool threwOverflow = false;
+68:             stage.ProcessFrame();
+69:             stage.ProcessFrame();
+70:             try { stage.ProcessFrame(); } catch (InvalidOperationException) { threwOverflow = true; }
+71:             Check("FIFO overflow guarded", threwOverflow, "3rd frame without Read throws");
+72:             stage.Reset();
+73:             Check("FIFO reset clears state", stage.Available == 0 && stage.LastVad == 0f,
+74:                 "Available=" + stage.Available + " LastVad=" + stage.LastVad);
+75: 
+76:             Console.WriteLine("== summary: " + (_failed == 0 ? "ALL PASS" : _failed + " FAILED") + " ==");
+77:             return _failed == 0 ? 0 : 1;
+78:         }
+79:     }
+80: }
+
+----- tools/check_bypass.py:1-30 -----
+1: #!/usr/bin/env python3
+2: """Mechanically prove the M4 render-loop bypass path is unchanged vs pre-M4."""
+3: import re
+4: import subprocess
+5: import sys
+6: 
+7: ROOT = __file__.rsplit("\\", 1)[0].rsplit("/", 1)[0] + "/.."
+8: PRE = subprocess.check_output(["git", "show", "7209b88:ApogeeMicBridge.cs"], cwd=ROOT).decode("utf-8-sig")
+9: CUR = open(ROOT + "/ApogeeMicBridge.cs", encoding="utf-8-sig").read()
+10: 
+11: START = "int needed = (int)Math.Ceiling(framesToWrite * step) + 2;"
+12: END = "renderClient.ReleaseBuffer(framesToWrite, 0);"
+13: 
+14: 
+15: def block(text):
+16:     a = text.index(START)
+17:     b = text.index(END, a) + len(END)
+18:     # strip indentation and blank lines; ignore bare braces introduced by the `else { }` wrapper
+19:     lines = [line.strip() for line in text[a:b].splitlines()]
+20:     return [line for line in lines if line and line not in ("{", "}")]
+21: 
+22: 
+23: old, new = block(PRE), block(CUR)
+24: same = old == new
+25: print("pre-M4 bypass statements=%d  current bypass statements=%d  identical=%s (ignoring else-wrapper braces)"
+26:       % (len(old), len(new), same))
+27: if not same:
+28:     import difflib
+29:     print("\n".join(difflib.unified_diff(old, new, "pre-M4", "current", lineterm="")))
+30: sys.exit(0 if same else 1)
+
+----- tools/analyze_live.py:1-89 -----
+1: #!/usr/bin/env python3
+2: """Analyze M5 live recordings (16-bit mono/stereo WAV) from CABLE Output.
+3: 
+4: Usage: analyze_live.py <off.wav> <on.wav> <out.json> [out.txt]
+5: Reports per-second RMS dBFS, band RMS (ambient 0-3s, noise 4-11s,
+6: tone 12-14s, tail 14-16s), noise reduction, clipping and dropout counts.
+7: """
+8: import json
+9: import math
+10: import struct
+11: import sys
+12: 
+13: 
+14: def read_wav(path):
+15:     b = open(path, "rb").read()
+16:     assert b[:4] == b"RIFF" and b[8:12] == b"WAVE"
+17:     pos = 12
+18:     sr = ch = bits = None
+19:     data = None
+20:     while pos + 8 <= len(b):
+21:         cid = b[pos:pos + 4]
+22:         sz = struct.unpack_from("<I", b, pos + 4)[0]
+23:         body = b[pos + 8:pos + 8 + sz]
+24:         if cid == b"fmt ":
+25:             _, ch, sr, _, _, bits = struct.unpack_from("<HHIIHH", body, 0)
+26:         elif cid == b"data":
+27:             data = body
+28:         pos += 8 + sz + (sz % 2)
+29:     assert bits == 16
+30:     vals = struct.unpack("<%dh" % (len(data) // 2), data)
+31:     if ch > 1:
+32:         vals = vals[::ch]
+33:     return sr, [v / 32768.0 for v in vals]
+34: 
+35: 
+36: def rms_db(xs):
+37:     if not xs:
+38:         return -144.0
+39:     e = sum(x * x for x in xs) / len(xs)
+40:     return 20.0 * math.log10(math.sqrt(e)) if e > 0 else -144.0
+41: 
+42: 
+43: def analyze(path):
+44:     sr, s = read_wav(path)
+45:     per_sec = [round(rms_db(s[i * sr:(i + 1) * sr]), 2) for i in range(int(math.ceil(len(s) / sr)))]
+46:     peak = max(abs(v) for v in s) if s else 0.0
+47:     clip = sum(1 for v in s if abs(v) >= 32767 / 32768.0)
+48:     # dropout: any 100 ms window with RMS < -90 dBFS inside active region 4..11 s
+49:     win = int(0.1 * sr)
+50:     active = s[4 * sr:11 * sr]
+51:     dropouts = sum(1 for i in range(0, len(active) - win, win)
+52:                    if rms_db(active[i:i + win]) < -90.0)
+53:     return dict(path=path, sr=sr, duration_s=round(len(s) / sr, 2),
+54:                 overall_dbfs=round(rms_db(s), 2),
+55:                 peak_dbfs=round(20 * math.log10(peak), 2) if peak > 0 else -144.0,
+56:                 clipped_samples=clip, dropouts_100ms=dropouts,
+57:                 ambient_0_3=round(rms_db(s[0:3 * sr]), 2),
+58:                 noise_4_11=round(rms_db(s[4 * sr:11 * sr]), 2),
+59:                 tone_12_14=round(rms_db(s[12 * sr:14 * sr]), 2),
+60:                 tail_14_16=round(rms_db(s[14 * sr:16 * sr]), 2),
+61:                 per_second_dbfs=per_sec)
+62: 
+63: 
+64: def main():
+65:     off = analyze(sys.argv[1])
+66:     on = analyze(sys.argv[2])
+67:     delta = round(off["noise_4_11"] - on["noise_4_11"], 2)
+68:     result = dict(off=off, on=on,
+69:                   noise_reduction_db=delta,
+70:                   tone_delta_db=round(off["tone_12_14"] - on["tone_12_14"], 2),
+71:                   ambient_delta_db=round(off["ambient_0_3"] - on["ambient_0_3"], 2))
+72:     text = json.dumps(result, ensure_ascii=False, indent=2)
+73:     print(text)
+74:     open(sys.argv[3], "w", encoding="utf-8").write(text + "\n")
+75:     if len(sys.argv) > 4:
+76:         lines = [
+77:             "M5-1 live comparison (CABLE Output, 48 kHz / 16-bit mono)",
+78:             "off: " + ", ".join("%s=%s" % (k, v) for k, v in off.items() if k != "per_second_dbfs"),
+79:             "on : " + ", ".join("%s=%s" % (k, v) for k, v in on.items() if k != "per_second_dbfs"),
+80:             "noise_reduction_db (4-11 s) = %.2f dB" % delta,
+81:             "tone_delta_db (12-14 s) = %.2f dB (positive = ON attenuated tone)" % result["tone_delta_db"],
+82:             "OFF per-second dBFS: " + " ".join(str(x) for x in off["per_second_dbfs"]),
+83:             "ON  per-second dBFS: " + " ".join(str(x) for x in on["per_second_dbfs"]),
+84:         ]
+85:         open(sys.argv[4], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+86: 
+87: 
+88: if __name__ == "__main__":
+89:     main()
+
+----- tools/run_live_compare.ps1:1-64 -----
+1: <#
+2: .SYNOPSIS
+3:     M5-1 live recording comparison: plays a controlled acoustic stimulus through
+4:     the default speaker while recording CABLE Output with denoise OFF then ON.
+5: #>
+6: $ErrorActionPreference = "Stop"
+7: $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+8: Push-Location $root
+9: $ev = Join-Path $root "loop\evidence"
+10: New-Item -ItemType Directory -Path $ev -Force | Out-Null
+11: $stim = Join-Path $ev "m5-stimulus.wav"
+12: $env:PYTHONIOENCODING = "utf-8"
+13: python tools\make_stimulus.py $stim
+14: if ($LASTEXITCODE -ne 0) { throw "stimulus generation failed" }
+15: 
+16: function Start-Proc([string]$file, [string]$arguments) {
+17:     $psi = New-Object System.Diagnostics.ProcessStartInfo
+18:     $psi.FileName = $file
+19:     $psi.Arguments = $arguments
+20:     $psi.UseShellExecute = $false
+21:     $psi.RedirectStandardOutput = $true
+22:     $psi.RedirectStandardError = $true
+23:     $psi.CreateNoWindow = $true
+24:     return [System.Diagnostics.Process]::Start($psi)
+25: }
+26: 
+27: function Wait-And-Log($p, [string]$logPath) {
+28:     $out = $p.StandardOutput.ReadToEnd()
+29:     $err = $p.StandardError.ReadToEnd()
+30:     $p.WaitForExit()
+31:     $code = $p.ExitCode
+32:     $p.Dispose()
+33:     [System.IO.File]::WriteAllText($logPath, $out + $err,
+34:         (New-Object System.Text.UTF8Encoding($false)))
+35:     return $code
+36: }
+37: 
+38: try {
+39:     foreach ($mode in @("off", "on")) {
+40:         $wav = Join-Path $ev ("m5-live-" + $mode + ".wav")
+41:         $bridgeLog = Join-Path $ev ("m5-bridge-" + $mode + ".txt")
+42:         $recLog = Join-Path $ev ("m5-record-" + $mode + ".txt")
+43:         $playerLog = Join-Path $ev ("m5-player-" + $mode + ".txt")
+44:         $bridgeArgs = "--selftest 22"
+45:         if ($mode -eq "off") { $bridgeArgs += " --no-denoise" }
+46:         Write-Host "=== mode=$mode ==="
+47:         $bridge = Start-Proc (Join-Path $root "ApogeeMicBridge.exe") $bridgeArgs
+48:         Start-Sleep -Seconds 1
+49:         $rec = Start-Proc (Join-Path $root "tools\CableRecord.exe") ("16 `"CABLE Output`" `"$wav`"")
+50:         Start-Sleep -Milliseconds 250
+51:         $player = Start-Proc "powershell" ("-NoProfile -Command `"(New-Object System.Media.SoundPlayer '$stim').PlaySync()`"")
+52:         $recCode = Wait-And-Log $rec $recLog
+53:         $playerCode = Wait-And-Log $player $playerLog
+54:         $bridgeCode = Wait-And-Log $bridge $bridgeLog
+55:         Write-Host "mode=$mode recExit=$recCode playerExit=$playerCode bridgeExit=$bridgeCode wavBytes=$((Get-Item $wav).Length)"
+56:     }
+57: 
+58:     python tools\analyze_live.py (Join-Path $ev "m5-live-off.wav") (Join-Path $ev "m5-live-on.wav") `
+59:         (Join-Path $ev "m5-live-metrics.json") (Join-Path $ev "m5-live-report.txt")
+60:     if ($LASTEXITCODE -ne 0) { throw "analysis failed" }
+61: } catch {
+62:     Write-Error ("LIVE-COMPARE FAILED: " + $_.Exception.ToString())
+63:     exit 1
+64: }
+
+----- loop/DECISIONS.md:1-53 -----
+1: # Decisions (ADR)
+2: 
+3: ## ADR-001: M3 数值一致性容差校准（_mm_rcp_ps 近似除法）
+4: 
+5: - 日期：2026-12-30，里程碑 M3（loop-6）
+6: - 背景：`docs/RNNOISE-DESIGN.md` §4.4 初始给出「每帧输出最大绝对误差 ≤ 1e-4、整体输出 SNR ≥ 60 dB、VAD 概率差 ≤ 1e-3」的目标容差，要求实测校准后写入测试，不得静默放宽。实测 C# 移植与上游 C 参考（golden int16 向量）的差异来源于上游在 `rnnoise/src/vec_avx.h` 的 Padé tanh/sigmoid 中使用 `_mm_rcp_ps` / `_mm256_rcp_ps` 近似倒数，而非精确除法。
+7: 
+8: ### 实测证据（`loop/evidence/m3-float-compare.txt`、`loop/evidence/m3-unit-tests.txt`）
+9: 
+10: | 输入 | 对比对象 | maxAbsErr (float) | SNR | VAD maxAbsDiff | samples>1e-4 |
+11: |---|---|---|---|---|---|
+12: | noise | C 原版（`_mm_rcp_ps`） | 1.13817 | 40.34 dB | 1.269e-3 | 95390 / 96000 |
+13: | sweep | C 原版（`_mm_rcp_ps`） | 1.34523 | 71.00 dB | 1.421e-4 | 85634 / 96000 |
+14: | silence | C 原版 | 0 | inf | 0 | 0 |
+15: | noise | C 诊断变体（仅把 `rcp_ps(den)` 换成精确除法） | **0.00124884** | **99.73 dB** | **1.490e-6** | 23146 / 96000 |
+16: | sweep | C 诊断变体 | **0.111389** | **99.64 dB** | **1.520e-5** | 61180 / 96000 |
+17: | silence | C 诊断变体 | 0 | inf | 0 | 0 |
+18: 
+19: int16 域对 golden 参考：`noise` maxAbsDiff=2 LSB / SNR=33.16 dB；`sweep` maxAbsDiff=2 LSB / SNR=66.46 dB；`silence` 0 差异；全部 14 项单元测试通过，单帧平均 1.499 ms（预算 3.0 ms，实时倍率 6.7x）。
+20: 
+21: 诊断变体 `rnnoise-research/debug/exact_src/` **仅用于归因**，不改变 golden 向量（golden 仍来自原版 C 参考）。换成精确除法后差异从 ~1 LSB 降到 ~0.001 LSB（约 100 dB SNR），证明 C# 网络前向、特征、状态机与上游数学一致，剩余误差完全来自上游 SIMD 倒数近似；C# 若刻意复刻 `_mm_rcp_ps` 的硬件近似反而会绑定特定 CPU 指令的精度行为，且对听感无意义。
+22: 
+23: ### 决定（校准后的验收阈值，写入 `Rnnoise/UnitTests.cs`）
+24: 
+25: 1. 对原版 C golden int16 向量：`maxAbsDiff ≤ 2 LSB`，`nonFinite == 0`；`silence` 要求逐样本 0 差异；`sweep` 要求 `SNR ≥ 60 dB`，`noise` 要求 `SNR ≥ 30 dB`（实测 33.16 dB）。
+26: 2. VAD 概率差阈值按原版参考校准为 `≤ 2e-3`（实测最大 1.269e-3），并同时保留「与精确除法 C 诊断变体差 ≤ 1e-5」（实测 1.520e-5 边界，记为 ≤ 2e-5）作为数学一致性佐证。
+27:    VAD 参考向量已固化到 `../../rnnoise-research/reference/testdata/{noise,sweep,silence}_vad.f32`，`TestVad` 单元测试强制执行 `≤ 2e-3`。
+28: 3. 不追求与 `_mm_rcp_ps` 逐位相同；浮点域「≤1e-4 / ≥60 dB」仅适用于精确除法数学语义，不对原版 SIMD 构建成立。
+29: 
+30: ## ADR-002: 权重内嵌与 SHA-256 校验
+31: 
+32: - 日期：2026-12-30，M1/M4
+33: - 背景：上游 `--dump-weights` 生成的标准模型含 29 个数组（含稀疏 GRU 索引），约 11.4 MB。
+34: - 决定：由 `tools/rnnoise_pack.py` 生成 `Rnnoise/rnnoise_standard.bin`（11,890,048 B），`build.ps1` 以 `/resource:` 内嵌进单个 `ApogeeMicBridge.exe`；`RnnoiseModel.LoadFromResource` 校验 SHA-256 == `40DD6423B946AAAE33F7DFA9FA798F787A1D56478E8F5E07B5328C696E9048B2`，不匹配即抛异常，加载失败时主程序降级为不降噪而不崩溃。
+35: - 理由：保持单 exe 分发、无外部文件依赖，避免权重损坏产生静默音频垃圾。
+36: 
+37: ## ADR-003: DenoiseStage FIFO 与 48 kHz 限定
+38: 
+39: - 日期：2026-12-30，M2-3/M4-1
+40: - 决定：RNNoise 固定 480 样本/帧（10 ms），在 WASAPI 渲染循环前插入 `DenoiseStage`（`DefaultCapacity=4096` 帧，输入队列 FIFO）；欠载时写静音并重置 prime 状态，溢出时抛 `InvalidOperationException`（由上层先保证帧数）。仅当 WASAPI 目标为 48 kHz 且模型可用时启用，其它采样率自动旁路并在状态栏/托盘显示 `Denoise N/A (48 kHz only)`。
+41: - 理由：渲染回调产出长度任意（framesToWrite 不固定），不能直接调用固定帧长的 denoiser；保留旁路路径逐位不变作为安全回退（托盘可随时关闭降噪）。
+42: 
+43: ## ADR-004: 修复实时支路归一化/int16 标度错配（M5-1 现场发现）
+44: 
+45: - 日期：2026-12-30，M5-1；由现场录音对比暴露，后经离线复现确认。
+46: - 现象：首次 M5-1 录音中 `Denoise ON` 与 `OFF` 的宽带噪声段 RMS 几乎相同（0.33 dB 差异），而同一段 `OFF` WAV 离线送入 C# / C 参考 denoiser 可降噪 16.00 dB。
+47: - 根因：`ApogeeMicBridge.cs` 的 `_ring` 保存归一化 `[-1,1]` 浮点（USB 样本除以 32768/8388608 后施加数字增益），但 `RnnoiseDenoiser.ProcessFrame` 遵循上游 C 接口，输入/输出均为 **int16 标度**浮点（约 `[-32768,32767]`）。直接把归一化样本送入 denoiser 使其能量远低于 `E < 0.04` 静音捷径门槛，RNN 与谱增益完全未生效；输出又按归一化值写回 WASAPI，等效于旁路。
+48: - 修复：
+49:   - 送入 `DenoiseStage.InputFrame` 前乘以 `32768.0f`；
+50:   - float32 WASAPI 输出把 `mono[f]` 乘以 `1.0f / 32768.0f`；
+51:   - 16-bit PCM 输出直接对 int16 标度的 `mono[f]` 四舍五入并钳位到 `[-32767,32767]`。
+52: - 复测：同一受控声学激励下宽带噪声段（4–11 s）由 `-28.08 dBFS` 降至 `-61.58 dBFS`，降噪 **33.50 dB**；0 clipping，`ErrPkts=0`，`GoodPkts` 持续增长，3428 个降噪帧 / 22 s。纯稳态单音被 attenuate 18.59 dB 属 RNNoise 对稳态音的预期行为（非语音）；语音/噪声黄金向量 VAD 最大 0.820/0.942、静音 0.000，证明语音段 VAD 正常。
+53: - 教训：离线 golden 使用 int16 PCM 输入，掩盖了实时支路与 `_ring` 的标度约定差异；今后任何插入 DSP 的实时支路都必须做「同一段现场输入离线 vs 实时」对比（本次即 `loop/evidence/m5-off.pcm` 离线 C 参考对照）。
+
+----- loop/evidence/m3-unit-tests.txt:1-41 -----
+1: ��= =   R N N o i s e   u n i t   t e s t s   = = 
+2:  
+3:  m o d e l :   r n n o i s e _ s t a n d a r d . b i n   a r r a y s = 2 9 
+4:  
+5:  P A S S   |   F F T   v s   n a i v e   D F T   |   m a x   n o r m a l i z e d   e r r o r   =   5 . 5 6 0 E - 0 0 9   ( t h r e s h o l d   1 e - 5 ) 
+6:  
+7:  P A S S   |   F F T   r o u n d - t r i p   |   m a x   a b s   e r r o r   =   2 . 3 8 4 E - 0 0 7   ( t h r e s h o l d   1 e - 4 ) 
+8:  
+9:  P A S S   |   s i l e n c e   s h o r t c u t   |   1 0   z e r o   f r a m e s   - >   o u t p u t   a l l   z e r o = T r u e ,   m a x   V A D = 0 
+10:  
+11:  P A S S   |   f i r s t - f r a m e   l a t e n c y   |   f r a m e   0   o u t p u t   a l l   z e r o = T r u e   ( V A D = 0 . 8 2 0 ) 
+12:  
+13:  P A S S   |   s e c o n d   f r a m e   c a r r i e s   a u d i o   |   f r a m e   1   e n e r g y   =   4 1 7 2 9 . 5 
+14:  
+15:  P A S S   |   r e s e t   d e t e r m i n i s m   |   2 0   f r a m e s   i d e n t i c a l   a f t e r   R e s e t ( )   =   T r u e 
+16:  
+17:  P A S S   |   D e n o i s e S t a g e   F I F O / c h u n k i n g   |   f r a m e s T o W r i t e   p a t t e r n   { 4 8 0 , 9 6 0 , 3 3 3 , 5 1 1 , 1 0 0 0 , 4 8 0 , 7 3 1 , 3 7 , 1 4 4 0 , 1 8 , . . . }   - >   i d e n t i c a l   t o   d i r e c t   l o o p   =   T r u e ,   c o m p a r e d = 4 5 3 2 ,   l e f t o v e r = 2 6 8 
+18:  
+19:  P A S S   |   D e n o i s e S t a g e   r e s e t   |   a f t e r   R e s e t ( )   i d e n t i c a l   t o   f r e s h   s t a g e   =   T r u e 
+20:  
+21:  P A S S   |   g o l d e n   n o i s e   |   f r a m e s = 2 0 0   m i s m a t c h = 5 3 7 2 / 9 5 5 2 0   ( 5 . 6 2 % )   m a x A b s D i f f = 2   L S B   S N R = 3 3 . 1 6   d B   n o n F i n i t e = 0 
+22:  
+23:  P A S S   |   g o l d e n   s w e e p   |   f r a m e s = 2 0 0   m i s m a t c h = 1 0 9 9 0 / 9 5 5 2 0   ( 1 1 . 5 1 % )   m a x A b s D i f f = 2   L S B   S N R = 6 6 . 4 6   d B   n o n F i n i t e = 0 
+24:  
+25:  P A S S   |   g o l d e n   s i l e n c e   |   f r a m e s = 2 0 0   m i s m a t c h = 0 / 9 5 5 2 0   ( 0 . 0 0 % )   m a x A b s D i f f = 0   L S B   S N R = 9 9 9 . 0 0   d B   n o n F i n i t e = 0 
+26:  
+27:  P A S S   |   V A D   n o i s e   |   f r a m e s = 2 0 0   m a x A b s D i f f = 1 . 2 6 9 E - 0 0 3   ( c a l i b r a t e d   t h r e s h o l d   2 e - 3 )   n o n F i n i t e = 0 
+28:  
+29:  P A S S   |   V A D   s w e e p   |   f r a m e s = 2 0 0   m a x A b s D i f f = 1 . 4 2 1 E - 0 0 4   ( c a l i b r a t e d   t h r e s h o l d   2 e - 3 )   n o n F i n i t e = 0 
+30:  
+31:  P A S S   |   V A D   s i l e n c e   |   f r a m e s = 2 0 0   m a x A b s D i f f = 0 . 0 0 0 E + 0 0 0   ( c a l i b r a t e d   t h r e s h o l d   2 e - 3 )   n o n F i n i t e = 0 
+32:  
+33:  P A S S   |   r e j e c t   t r u n c a t e d   b l o b   |   1 0 0 - b y t e   t r u n c a t i o n   t h r o w s = T r u e 
+34:  
+35:  P A S S   |   r e j e c t   b a d   m a g i c   |   c o r r u p t e d   m a g i c   t h r o w s = T r u e 
+36:  
+37:  P A S S   |   p e r f o r m a n c e   |   a v g   1 . 5 2 1   m s / f r a m e   o v e r   2 0 0   f r a m e s   ( b u d g e t   3 . 0   m s ,   r e a l t i m e   f a c t o r   6 . 6 x ) 
+38:  
+39:  = =   s u m m a r y :   1 7   p a s s e d ,   0   f a i l e d   = = 
+40:  
+41:  
+
+----- loop/evidence/m4-bypass-proof.txt:1-3 -----
+1: ��p r e - M 4   b y p a s s   s t a t e m e n t s = 4 5     c u r r e n t   b y p a s s   s t a t e m e n t s = 4 5     i d e n t i c a l = T r u e   ( i g n o r i n g   e l s e - w r a p p e r   b r a c e s ) 
+2:  
+3:  
+
+----- loop/evidence/m4-policy-tests.txt:1-29 -----
+1: ��= =   M 4 - 2   b r i d g e   p o l i c y   t e s t s   = = 
+2:  
+3:  P A S S   |   e m b e d d e d   m o d e l   l o a d e d   |   D e n o i s e A v a i l a b l e = T r u e 
+4:  
+5:  P A S S   |   d e n o i s e   e n a b l e d   b y   d e f a u l t   |   D e n o i s e E n a b l e d = T r u e 
+6:  
+7:  P A S S   |   4 8   k H z   a c t i v e   O N   |   D e n o i s e   O N   a c t i v e = T r u e 
+8:  
+9:  P A S S   |   4 8   k H z   t o g g l e   O F F   |   D e n o i s e   O F F   a c t i v e = F a l s e 
+10:  
+11:  P A S S   |   4 8   k H z   t o g g l e   b a c k   O N   |   D e n o i s e   O N 
+12:  
+13:  P A S S   |   4 4 . 1   k H z   b y p a s s   g a t i n g   |   D e n o i s e   N / A   ( 4 8   k H z   o n l y )   a c t i v e = F a l s e 
+14:  
+15:  P A S S   |   9 6   k H z   b y p a s s   g a t i n g   |   D e n o i s e   N / A   ( 4 8   k H z   o n l y )   a c t i v e = F a l s e 
+16:  
+17:  P A S S   |   m i s s i n g   m o d e l   �!  b y p a s s   |   D e n o i s e   N / A   ( m o d e l   u n a v a i l a b l e ) 
+18:  
+19:  P A S S   |   F I F O   u n d e r r u n   r e a d   r e j e c t e d   |   R e a d ( 1 0 )   o n   e m p t y   F I F O   t h r o w s 
+20:  
+21:  P A S S   |   F I F O   e x a c t   d r a i n   |   A v a i l a b l e = 0 
+22:  
+23:  P A S S   |   F I F O   o v e r f l o w   g u a r d e d   |   3 r d   f r a m e   w i t h o u t   R e a d   t h r o w s 
+24:  
+25:  P A S S   |   F I F O   r e s e t   c l e a r s   s t a t e   |   A v a i l a b l e = 0   L a s t V a d = 0 
+26:  
+27:  = =   s u m m a r y :   A L L   P A S S   = = 
+28:  
+29:  
+
+----- loop/evidence/m4-selftest-30-on.txt:1-125 -----
+1: Denoise model loaded: standard (29 arrays)
+2: MiC stream started (48000 Hz, 4-byte subframes, EP 0x82, MaxPkt=192)
+3: WASAPI target: CABLE Input (VB-Audio Virtual Cable) (48000 Hz, 2 ch, 32-bit float)
+4: 24-in-32 alignment: MSB-aligned (bytes 1..3)
+5: [0.25s] State=Streaming | GoodPkts=232 ErrPkts=0 | Peak=-33.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+6: [0.50s] State=Streaming | GoodPkts=496 ErrPkts=0 | Peak=-31.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+7: [0.75s] State=Streaming | GoodPkts=752 ErrPkts=0 | Peak=-32.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+8: [1.00s] State=Streaming | GoodPkts=1000 ErrPkts=0 | Peak=-32.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+9: [1.25s] State=Streaming | GoodPkts=1248 ErrPkts=0 | Peak=-33.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+10: [1.50s] State=Streaming | GoodPkts=1520 ErrPkts=0 | Peak=-33.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+11: [1.75s] State=Streaming | GoodPkts=1784 ErrPkts=0 | Peak=-33.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+12: [2.00s] State=Streaming | GoodPkts=2032 ErrPkts=0 | Peak=-32.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+13: [2.25s] State=Streaming | GoodPkts=2288 ErrPkts=0 | Peak=-30.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+14: [2.50s] State=Streaming | GoodPkts=2544 ErrPkts=0 | Peak=-34.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+15: [2.75s] State=Streaming | GoodPkts=2792 ErrPkts=0 | Peak=-33.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+16: [3.00s] State=Streaming | GoodPkts=3048 ErrPkts=0 | Peak=-33.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+17: [3.25s] State=Streaming | GoodPkts=3296 ErrPkts=0 | Peak=-34.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+18: [3.50s] State=Streaming | GoodPkts=3552 ErrPkts=0 | Peak=-33.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+19: [3.75s] State=Streaming | GoodPkts=3816 ErrPkts=0 | Peak=-32.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+20: [4.00s] State=Streaming | GoodPkts=4072 ErrPkts=0 | Peak=-31.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+21: [4.25s] State=Streaming | GoodPkts=4320 ErrPkts=0 | Peak=-34.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+22: [4.50s] State=Streaming | GoodPkts=4576 ErrPkts=0 | Peak=-33.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+23: [4.75s] State=Streaming | GoodPkts=4824 ErrPkts=0 | Peak=-31.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+24: [5.00s] State=Streaming | GoodPkts=5080 ErrPkts=0 | Peak=-31.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+25: [5.25s] State=Streaming | GoodPkts=5344 ErrPkts=0 | Peak=-32.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+26: [5.50s] State=Streaming | GoodPkts=5592 ErrPkts=0 | Peak=-33.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+27: [5.75s] State=Streaming | GoodPkts=5848 ErrPkts=0 | Peak=-32.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+28: [6.00s] State=Streaming | GoodPkts=6104 ErrPkts=0 | Peak=-32.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+29: [6.25s] State=Streaming | GoodPkts=6360 ErrPkts=0 | Peak=-31.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+30: [6.50s] State=Streaming | GoodPkts=6608 ErrPkts=0 | Peak=-32.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+31: [6.75s] State=Streaming | GoodPkts=6864 ErrPkts=0 | Peak=-29.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+32: [7.00s] State=Streaming | GoodPkts=7120 ErrPkts=0 | Peak=-30.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+33: [7.25s] State=Streaming | GoodPkts=7376 ErrPkts=0 | Peak=-31.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+34: [7.50s] State=Streaming | GoodPkts=7632 ErrPkts=0 | Peak=-30.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+35: [7.75s] State=Streaming | GoodPkts=7896 ErrPkts=0 | Peak=-30.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+36: [8.00s] State=Streaming | GoodPkts=8152 ErrPkts=0 | Peak=-28.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+37: [8.25s] State=Streaming | GoodPkts=8400 ErrPkts=0 | Peak=-31.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+38: [8.50s] State=Streaming | GoodPkts=8656 ErrPkts=0 | Peak=-30.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+39: [8.75s] State=Streaming | GoodPkts=8904 ErrPkts=0 | Peak=-30.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+40: [9.00s] State=Streaming | GoodPkts=9160 ErrPkts=0 | Peak=-31.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+41: [9.25s] State=Streaming | GoodPkts=9416 ErrPkts=0 | Peak=-32.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+42: [9.50s] State=Streaming | GoodPkts=9672 ErrPkts=0 | Peak=-31.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+43: [9.75s] State=Streaming | GoodPkts=9920 ErrPkts=0 | Peak=-30.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+44: [10.00s] State=Streaming | GoodPkts=10176 ErrPkts=0 | Peak=-28.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+45: [10.25s] State=Streaming | GoodPkts=10440 ErrPkts=0 | Peak=-30.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+46: [10.50s] State=Streaming | GoodPkts=10704 ErrPkts=0 | Peak=-30.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+47: [10.75s] State=Streaming | GoodPkts=10952 ErrPkts=0 | Peak=-32.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+48: [11.00s] State=Streaming | GoodPkts=11208 ErrPkts=0 | Peak=-31.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+49: [11.25s] State=Streaming | GoodPkts=11464 ErrPkts=0 | Peak=-32.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+50: [11.50s] State=Streaming | GoodPkts=11712 ErrPkts=0 | Peak=-33.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+51: [11.75s] State=Streaming | GoodPkts=11968 ErrPkts=0 | Peak=-33.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+52: [12.00s] State=Streaming | GoodPkts=12216 ErrPkts=0 | Peak=-29.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+53: [12.25s] State=Streaming | GoodPkts=12488 ErrPkts=0 | Peak=-31.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+54: [12.50s] State=Streaming | GoodPkts=12736 ErrPkts=0 | Peak=-31.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+55: [12.75s] State=Streaming | GoodPkts=12992 ErrPkts=0 | Peak=-32.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+56: [13.00s] State=Streaming | GoodPkts=13240 ErrPkts=0 | Peak=-30.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+57: [13.25s] State=Streaming | GoodPkts=13496 ErrPkts=0 | Peak=-31.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+58: [13.50s] State=Streaming | GoodPkts=13744 ErrPkts=0 | Peak=-30.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+59: [13.75s] State=Streaming | GoodPkts=14008 ErrPkts=0 | Peak=-31.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+60: [14.00s] State=Streaming | GoodPkts=14264 ErrPkts=0 | Peak=-31.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+61: [14.25s] State=Streaming | GoodPkts=14528 ErrPkts=0 | Peak=-31.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+62: [14.50s] State=Streaming | GoodPkts=14776 ErrPkts=0 | Peak=-30.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+63: [14.75s] State=Streaming | GoodPkts=15032 ErrPkts=0 | Peak=-29.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+64: [15.00s] State=Streaming | GoodPkts=15288 ErrPkts=0 | Peak=-30.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+65: [15.25s] State=Streaming | GoodPkts=15536 ErrPkts=0 | Peak=-31.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+66: [15.50s] State=Streaming | GoodPkts=15800 ErrPkts=0 | Peak=-31.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+67: [15.75s] State=Streaming | GoodPkts=16064 ErrPkts=0 | Peak=-30.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+68: [16.00s] State=Streaming | GoodPkts=16336 ErrPkts=0 | Peak=-30.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+69: [16.25s] State=Streaming | GoodPkts=16584 ErrPkts=0 | Peak=-30.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+70: [16.50s] State=Streaming | GoodPkts=16848 ErrPkts=0 | Peak=-31.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+71: [16.75s] State=Streaming | GoodPkts=17104 ErrPkts=0 | Peak=-30.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+72: [17.00s] State=Streaming | GoodPkts=17360 ErrPkts=0 | Peak=-31.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+73: [17.25s] State=Streaming | GoodPkts=17616 ErrPkts=0 | Peak=-30.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+74: [17.50s] State=Streaming | GoodPkts=17880 ErrPkts=0 | Peak=-29.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+75: [17.75s] State=Streaming | GoodPkts=18128 ErrPkts=0 | Peak=-31.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+76: [18.00s] State=Streaming | GoodPkts=18384 ErrPkts=0 | Peak=-31.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+77: [18.25s] State=Streaming | GoodPkts=18640 ErrPkts=0 | Peak=-31.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+78: [18.50s] State=Streaming | GoodPkts=18904 ErrPkts=0 | Peak=-30.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+79: [18.75s] State=Streaming | GoodPkts=19152 ErrPkts=0 | Peak=-32.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+80: [19.00s] State=Streaming | GoodPkts=19408 ErrPkts=0 | Peak=-31.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+81: [19.25s] State=Streaming | GoodPkts=19656 ErrPkts=0 | Peak=-33.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+82: [19.50s] State=Streaming | GoodPkts=19912 ErrPkts=0 | Peak=-32.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+83: [19.75s] State=Streaming | GoodPkts=20160 ErrPkts=0 | Peak=-32.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+84: [20.00s] State=Streaming | GoodPkts=20408 ErrPkts=0 | Peak=-32.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+85: [20.25s] State=Streaming | GoodPkts=20672 ErrPkts=0 | Peak=-32.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+86: [20.50s] State=Streaming | GoodPkts=20944 ErrPkts=0 | Peak=-31.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+87: [20.75s] State=Streaming | GoodPkts=21192 ErrPkts=0 | Peak=-31.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+88: [21.00s] State=Streaming | GoodPkts=21448 ErrPkts=0 | Peak=-31.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+89: [21.25s] State=Streaming | GoodPkts=21704 ErrPkts=0 | Peak=-31.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+90: [21.50s] State=Streaming | GoodPkts=21952 ErrPkts=0 | Peak=-28.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+91: [21.75s] State=Streaming | GoodPkts=22208 ErrPkts=0 | Peak=-28.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+92: [22.00s] State=Streaming | GoodPkts=22456 ErrPkts=0 | Peak=-31.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+93: [22.25s] State=Streaming | GoodPkts=22712 ErrPkts=0 | Peak=-32.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+94: [22.50s] State=Streaming | GoodPkts=22968 ErrPkts=0 | Peak=-31.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+95: [22.75s] State=Streaming | GoodPkts=23216 ErrPkts=0 | Peak=-31.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+96: [23.00s] State=Streaming | GoodPkts=23472 ErrPkts=0 | Peak=-31.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+97: [23.25s] State=Streaming | GoodPkts=23720 ErrPkts=0 | Peak=-32.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+98: [23.50s] State=Streaming | GoodPkts=23976 ErrPkts=0 | Peak=-31.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+99: [23.75s] State=Streaming | GoodPkts=24232 ErrPkts=0 | Peak=-32.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+100: [24.00s] State=Streaming | GoodPkts=24488 ErrPkts=0 | Peak=-30.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+101: [24.25s] State=Streaming | GoodPkts=24744 ErrPkts=0 | Peak=-30.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+102: [24.50s] State=Streaming | GoodPkts=24992 ErrPkts=0 | Peak=-31.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+103: [24.75s] State=Streaming | GoodPkts=25248 ErrPkts=0 | Peak=-29.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+104: [25.00s] State=Streaming | GoodPkts=25504 ErrPkts=0 | Peak=-32.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+105: [25.25s] State=Streaming | GoodPkts=25752 ErrPkts=0 | Peak=-31.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+106: [25.50s] State=Streaming | GoodPkts=26008 ErrPkts=0 | Peak=-33.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+107: [25.75s] State=Streaming | GoodPkts=26256 ErrPkts=0 | Peak=-30.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+108: [26.00s] State=Streaming | GoodPkts=26520 ErrPkts=0 | Peak=-30.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+109: [26.25s] State=Streaming | GoodPkts=26768 ErrPkts=0 | Peak=-33.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+110: [26.50s] State=Streaming | GoodPkts=27024 ErrPkts=0 | Peak=-31.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+111: [26.75s] State=Streaming | GoodPkts=27272 ErrPkts=0 | Peak=-30.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+112: [27.00s] State=Streaming | GoodPkts=27528 ErrPkts=0 | Peak=-32.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+113: [27.25s] State=Streaming | GoodPkts=27792 ErrPkts=0 | Peak=-32.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+114: [27.50s] State=Streaming | GoodPkts=28040 ErrPkts=0 | Peak=-33.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+115: [27.75s] State=Streaming | GoodPkts=28296 ErrPkts=0 | Peak=-33.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+116: [28.00s] State=Streaming | GoodPkts=28560 ErrPkts=0 | Peak=-31.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+117: [28.25s] State=Streaming | GoodPkts=28832 ErrPkts=0 | Peak=-30.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+118: [28.50s] State=Streaming | GoodPkts=29080 ErrPkts=0 | Peak=-31.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+119: [28.75s] State=Streaming | GoodPkts=29336 ErrPkts=0 | Peak=-30.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+120: [29.00s] State=Streaming | GoodPkts=29592 ErrPkts=0 | Peak=-31.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+121: [29.25s] State=Streaming | GoodPkts=29840 ErrPkts=0 | Peak=-32.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+122: [29.50s] State=Streaming | GoodPkts=30088 ErrPkts=0 | Peak=-33.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+123: [29.75s] State=Streaming | GoodPkts=30344 ErrPkts=0 | Peak=-34.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+124: [30.00s] State=Streaming | GoodPkts=30592 ErrPkts=0 | Peak=-32.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise ON
+125: MiC stream stopped cleanly.
+
+----- loop/evidence/m4-selftest-10-off.txt:1-45 -----
+1: Denoise model loaded: standard (29 arrays)
+2: WASAPI target: CABLE Input (VB-Audio Virtual Cable) (48000 Hz, 2 ch, 32-bit float)
+3: MiC stream started (48000 Hz, 4-byte subframes, EP 0x82, MaxPkt=192)
+4: 24-in-32 alignment: MSB-aligned (bytes 1..3)
+5: [0.25s] State=Streaming | GoodPkts=224 ErrPkts=0 | Peak=-34.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+6: [0.50s] State=Streaming | GoodPkts=496 ErrPkts=0 | Peak=-32.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+7: [0.75s] State=Streaming | GoodPkts=744 ErrPkts=0 | Peak=-34.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+8: [1.00s] State=Streaming | GoodPkts=992 ErrPkts=0 | Peak=-34.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+9: [1.25s] State=Streaming | GoodPkts=1248 ErrPkts=0 | Peak=-32.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+10: [1.50s] State=Streaming | GoodPkts=1512 ErrPkts=0 | Peak=-31.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+11: [1.75s] State=Streaming | GoodPkts=1760 ErrPkts=0 | Peak=-35.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+12: [2.00s] State=Streaming | GoodPkts=2016 ErrPkts=0 | Peak=-35.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+13: [2.25s] State=Streaming | GoodPkts=2264 ErrPkts=0 | Peak=-34.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+14: [2.50s] State=Streaming | GoodPkts=2520 ErrPkts=0 | Peak=-34.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+15: [2.75s] State=Streaming | GoodPkts=2776 ErrPkts=0 | Peak=-34.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+16: [3.00s] State=Streaming | GoodPkts=3032 ErrPkts=0 | Peak=-33.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+17: [3.25s] State=Streaming | GoodPkts=3280 ErrPkts=0 | Peak=-32.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+18: [3.50s] State=Streaming | GoodPkts=3536 ErrPkts=0 | Peak=-32.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+19: [3.75s] State=Streaming | GoodPkts=3800 ErrPkts=0 | Peak=-33.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+20: [4.00s] State=Streaming | GoodPkts=4064 ErrPkts=0 | Peak=-32.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+21: [4.25s] State=Streaming | GoodPkts=4320 ErrPkts=0 | Peak=-33.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+22: [4.50s] State=Streaming | GoodPkts=4576 ErrPkts=0 | Peak=-33.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+23: [4.75s] State=Streaming | GoodPkts=4832 ErrPkts=0 | Peak=-34.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+24: [5.00s] State=Streaming | GoodPkts=5096 ErrPkts=0 | Peak=-31.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+25: [5.25s] State=Streaming | GoodPkts=5352 ErrPkts=0 | Peak=-31.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+26: [5.50s] State=Streaming | GoodPkts=5608 ErrPkts=0 | Peak=-32.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+27: [5.75s] State=Streaming | GoodPkts=5864 ErrPkts=0 | Peak=-33.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+28: [6.00s] State=Streaming | GoodPkts=6128 ErrPkts=0 | Peak=-32.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+29: [6.25s] State=Streaming | GoodPkts=6392 ErrPkts=0 | Peak=-32.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+30: [6.50s] State=Streaming | GoodPkts=6648 ErrPkts=0 | Peak=-33.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+31: [6.75s] State=Streaming | GoodPkts=6912 ErrPkts=0 | Peak=-31.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+32: [7.00s] State=Streaming | GoodPkts=7160 ErrPkts=0 | Peak=-33.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+33: [7.25s] State=Streaming | GoodPkts=7424 ErrPkts=0 | Peak=-32.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+34: [7.50s] State=Streaming | GoodPkts=7680 ErrPkts=0 | Peak=-33.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+35: [7.75s] State=Streaming | GoodPkts=7936 ErrPkts=0 | Peak=-32.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+36: [8.00s] State=Streaming | GoodPkts=8192 ErrPkts=0 | Peak=-33.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+37: [8.25s] State=Streaming | GoodPkts=8440 ErrPkts=0 | Peak=-31.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+38: [8.50s] State=Streaming | GoodPkts=8696 ErrPkts=0 | Peak=-34.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+39: [8.75s] State=Streaming | GoodPkts=8952 ErrPkts=0 | Peak=-31.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+40: [9.00s] State=Streaming | GoodPkts=9200 ErrPkts=0 | Peak=-31.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+41: [9.25s] State=Streaming | GoodPkts=9456 ErrPkts=0 | Peak=-33.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+42: [9.50s] State=Streaming | GoodPkts=9720 ErrPkts=0 | Peak=-35.0 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+43: [9.75s] State=Streaming | GoodPkts=9984 ErrPkts=0 | Peak=-32.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+44: [10.00s] State=Streaming | GoodPkts=10232 ErrPkts=0 | Peak=-31.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF
+45: MiC stream stopped cleanly.
+
+----- loop/evidence/m5-live-report.txt:1-7 -----
+1: M5-1 live comparison (CABLE Output, 48 kHz / 16-bit mono)
+2: off: path=D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-windows-bridge\loop\evidence\m5-live-off.wav, sr=48000, duration_s=16.0, overall_dbfs=-28.51, peak_dbfs=-11.54, clipped_samples=0, dropouts_100ms=0, ambient_0_3=-37.94, noise_4_11=-28.08, tone_12_14=-30.38, tail_14_16=-24.42
+3: on : path=D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-windows-bridge\loop\evidence\m5-live-on.wav, sr=48000, duration_s=16.0, overall_dbfs=-56.55, peak_dbfs=-27.56, clipped_samples=0, dropouts_100ms=2, ambient_0_3=-81.38, noise_4_11=-61.58, tone_12_14=-48.97, tail_14_16=-68.94
+4: noise_reduction_db (4-11 s) = 33.50 dB
+5: tone_delta_db (12-14 s) = 18.59 dB (positive = ON attenuated tone)
+6: OFF per-second dBFS: -37.03 -41.28 -36.8 -31.03 -27.87 -28.57 -27.03 -28.0 -28.8 -29.03 -27.59 -28.73 -30.05 -30.73 -22.81 -27.0
+7: ON  per-second dBFS: -76.61 -144.0 -144.0 -53.2 -54.27 -64.05 -69.98 -73.17 -64.85 -68.77 -69.3 -68.17 -51.15 -47.52 -66.22 -77.88
+
+----- loop/evidence/m5-live-metrics.json:1-67 -----
+1: {
+2:   "off": {
+3:     "path": "D:\\WIN11文件\\文档\\deepseek-harness\\default-workspace\\apogee-mic-windows-bridge\\loop\\evidence\\m5-live-off.wav",
+4:     "sr": 48000,
+5:     "duration_s": 16.0,
+6:     "overall_dbfs": -28.51,
+7:     "peak_dbfs": -11.54,
+8:     "clipped_samples": 0,
+9:     "dropouts_100ms": 0,
+10:     "ambient_0_3": -37.94,
+11:     "noise_4_11": -28.08,
+12:     "tone_12_14": -30.38,
+13:     "tail_14_16": -24.42,
+14:     "per_second_dbfs": [
+15:       -37.03,
+16:       -41.28,
+17:       -36.8,
+18:       -31.03,
+19:       -27.87,
+20:       -28.57,
+21:       -27.03,
+22:       -28.0,
+23:       -28.8,
+24:       -29.03,
+25:       -27.59,
+26:       -28.73,
+27:       -30.05,
+28:       -30.73,
+29:       -22.81,
+30:       -27.0
+31:     ]
+32:   },
+33:   "on": {
+34:     "path": "D:\\WIN11文件\\文档\\deepseek-harness\\default-workspace\\apogee-mic-windows-bridge\\loop\\evidence\\m5-live-on.wav",
+35:     "sr": 48000,
+36:     "duration_s": 16.0,
+37:     "overall_dbfs": -56.55,
+38:     "peak_dbfs": -27.56,
+39:     "clipped_samples": 0,
+40:     "dropouts_100ms": 2,
+41:     "ambient_0_3": -81.38,
+42:     "noise_4_11": -61.58,
+43:     "tone_12_14": -48.97,
+44:     "tail_14_16": -68.94,
+45:     "per_second_dbfs": [
+46:       -76.61,
+47:       -144.0,
+48:       -144.0,
+49:       -53.2,
+50:       -54.27,
+51:       -64.05,
+52:       -69.98,
+53:       -73.17,
+54:       -64.85,
+55:       -68.77,
+56:       -69.3,
+57:       -68.17,
+58:       -51.15,
+59:       -47.52,
+60:       -66.22,
+61:       -77.88
+62:     ]
+63:   },
+64:   "noise_reduction_db": 33.5,
+65:   "tone_delta_db": 18.59,
+66:   "ambient_delta_db": 43.44
+67: }

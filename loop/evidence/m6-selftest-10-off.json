@@ -1,0 +1,14 @@
+{
+    "seconds_requested":  10,
+    "wall_seconds":  10.34,
+    "exit_code":  0,
+    "cpu_ms_total":  156.2,
+    "cpu_percent_of_one_core":  1.51,
+    "cpu_percent_of_system":  0.09,
+    "logical_cpus":  16,
+    "denoise_status":  "OFF",
+    "good_packets":  10248,
+    "error_packets":  0,
+    "error_like_lines":  0,
+    "log":  "m6-selftest-10-off.txt"
+}

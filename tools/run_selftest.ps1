@@ -34,6 +34,7 @@ if (-not $AnalyzeOnly) {
     $stdout = $p.StandardOutput.ReadToEnd()
     $stderr = $p.StandardError.ReadToEnd()
     $p.WaitForExit()
+    $p.Refresh()
     $sw.Stop()
     $wallSeconds = $sw.Elapsed.TotalSeconds
     $cpu = $p.TotalProcessorTime.TotalMilliseconds

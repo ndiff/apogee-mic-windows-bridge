@@ -48,6 +48,8 @@ namespace Rnnoise
         {
             _head = 0;
             _count = 0;
+            Array.Clear(_inputFrame, 0, FrameSize);
+            Array.Clear(_outputFrame, 0, FrameSize);
             _denoiser.Reset();
             LastVad = 0f;
         }

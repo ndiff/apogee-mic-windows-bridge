@@ -1,7 +1,9 @@
 M5-1 live comparison (CABLE Output, 48 kHz / 16-bit mono)
-off: path=D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-windows-bridge\loop\evidence\m5-live-off.wav, sr=48000, duration_s=16.0, overall_dbfs=-28.51, peak_dbfs=-11.54, clipped_samples=0, dropouts_100ms=0, ambient_0_3=-37.94, noise_4_11=-28.08, tone_12_14=-30.38, tail_14_16=-24.42
-on : path=D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-windows-bridge\loop\evidence\m5-live-on.wav, sr=48000, duration_s=16.0, overall_dbfs=-56.55, peak_dbfs=-27.56, clipped_samples=0, dropouts_100ms=2, ambient_0_3=-81.38, noise_4_11=-61.58, tone_12_14=-48.97, tail_14_16=-68.94
-noise_reduction_db (4-11 s) = 33.50 dB
-tone_delta_db (12-14 s) = 18.59 dB (positive = ON attenuated tone)
-OFF per-second dBFS: -37.03 -41.28 -36.8 -31.03 -27.87 -28.57 -27.03 -28.0 -28.8 -29.03 -27.59 -28.73 -30.05 -30.73 -22.81 -27.0
-ON  per-second dBFS: -76.61 -144.0 -144.0 -53.2 -54.27 -64.05 -69.98 -73.17 -64.85 -68.77 -69.3 -68.17 -51.15 -47.52 -66.22 -77.88
+off: path=D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-windows-bridge\loop\evidence\m5-live-off.wav, sr=48000, duration_s=20.0, overall_dbfs=-32.02, peak_dbfs=-16.22, clipped_samples=0, dropouts_100ms=0, ambient_0_3=-39.59, noise_4_11=-29.55, tone_12_14=-33.79, speech_16_18=-31.84, tail_18_20=-35.07
+on : path=D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-windows-bridge\loop\evidence\m5-live-on.wav, sr=48000, duration_s=20.0, overall_dbfs=-65.38, peak_dbfs=-35.66, clipped_samples=0, dropouts_100ms=0, ambient_0_3=-90.17, noise_4_11=-68.9, tone_12_14=-57.68, speech_16_18=-64.32, tail_18_20=-70.77
+noise_reduction_db (4-11 s) = 39.35 dB
+tone_delta_db (12-14 s) = 23.89 dB (positive = ON attenuated tone)
+speech_delta_db (16-18 s, upstream golden speech) = 32.48 dB (positive = ON attenuated speech)
+NOTE: -144.0 dBFS is a digital-silence sentinel (zero energy), not a measured noise floor.
+OFF per-second dBFS: -38.35 -39.55 -41.37 -32.87 -29.49 -29.47 -29.5 -29.51 -29.6 -29.68 -29.59 -29.58 -31.22 -40.94 -42.83 -44.1 -33.85 -30.48 -32.64 -41.15
+ON  per-second dBFS: -85.73 -96.72 -144.0 -63.49 -69.68 -67.47 -67.3 -69.75 -68.9 -69.8 -70.44 -69.29 -55.45 -62.53 -96.32 -101.07 -63.12 -65.97 -69.95 -71.78

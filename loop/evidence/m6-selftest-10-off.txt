@@ -1,0 +1,45 @@
+Denoise model loaded: standard (29 arrays)
+MiC stream started (48000 Hz, 4-byte subframes, EP 0x82, MaxPkt=192)
+WASAPI target: CABLE Input (VB-Audio Virtual Cable) (48000 Hz, 2 ch, 32-bit float)
+24-in-32 alignment: MSB-aligned (bytes 1..3)
+[0.25s] State=Streaming | GoodPkts=240 ErrPkts=0 | Peak=-35.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[0.50s] State=Streaming | GoodPkts=496 ErrPkts=0 | Peak=-34.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[0.75s] State=Streaming | GoodPkts=760 ErrPkts=0 | Peak=-35.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[1.00s] State=Streaming | GoodPkts=1008 ErrPkts=0 | Peak=-34.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[1.25s] State=Streaming | GoodPkts=1264 ErrPkts=0 | Peak=-35.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[1.50s] State=Streaming | GoodPkts=1520 ErrPkts=0 | Peak=-35.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[1.75s] State=Streaming | GoodPkts=1768 ErrPkts=0 | Peak=-34.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[2.00s] State=Streaming | GoodPkts=2040 ErrPkts=0 | Peak=-34.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[2.25s] State=Streaming | GoodPkts=2296 ErrPkts=0 | Peak=-35.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[2.50s] State=Streaming | GoodPkts=2552 ErrPkts=0 | Peak=-34.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[2.75s] State=Streaming | GoodPkts=2816 ErrPkts=0 | Peak=-33.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[3.00s] State=Streaming | GoodPkts=3072 ErrPkts=0 | Peak=-32.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[3.25s] State=Streaming | GoodPkts=3328 ErrPkts=0 | Peak=-36.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[3.50s] State=Streaming | GoodPkts=3600 ErrPkts=0 | Peak=-34.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[3.75s] State=Streaming | GoodPkts=3864 ErrPkts=0 | Peak=-32.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[4.00s] State=Streaming | GoodPkts=4128 ErrPkts=0 | Peak=-33.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[4.25s] State=Streaming | GoodPkts=4392 ErrPkts=0 | Peak=-34.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[4.50s] State=Streaming | GoodPkts=4648 ErrPkts=0 | Peak=-34.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[4.75s] State=Streaming | GoodPkts=4896 ErrPkts=0 | Peak=-34.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[5.00s] State=Streaming | GoodPkts=5152 ErrPkts=0 | Peak=-34.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[5.25s] State=Streaming | GoodPkts=5408 ErrPkts=0 | Peak=-35.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[5.50s] State=Streaming | GoodPkts=5656 ErrPkts=0 | Peak=-33.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[5.75s] State=Streaming | GoodPkts=5920 ErrPkts=0 | Peak=-34.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[6.00s] State=Streaming | GoodPkts=6176 ErrPkts=0 | Peak=-32.4 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[6.25s] State=Streaming | GoodPkts=6448 ErrPkts=0 | Peak=-34.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[6.50s] State=Streaming | GoodPkts=6696 ErrPkts=0 | Peak=-34.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[6.75s] State=Streaming | GoodPkts=6952 ErrPkts=0 | Peak=-34.9 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[7.00s] State=Streaming | GoodPkts=7200 ErrPkts=0 | Peak=-36.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[7.25s] State=Streaming | GoodPkts=7456 ErrPkts=0 | Peak=-37.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[7.50s] State=Streaming | GoodPkts=7712 ErrPkts=0 | Peak=-34.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[7.75s] State=Streaming | GoodPkts=7968 ErrPkts=0 | Peak=-33.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[8.00s] State=Streaming | GoodPkts=8224 ErrPkts=0 | Peak=-26.8 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[8.25s] State=Streaming | GoodPkts=8472 ErrPkts=0 | Peak=-32.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[8.50s] State=Streaming | GoodPkts=8728 ErrPkts=0 | Peak=-34.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[8.75s] State=Streaming | GoodPkts=8984 ErrPkts=0 | Peak=-35.7 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[9.00s] State=Streaming | GoodPkts=9232 ErrPkts=0 | Peak=-30.5 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[9.25s] State=Streaming | GoodPkts=9488 ErrPkts=0 | Peak=-31.3 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[9.50s] State=Streaming | GoodPkts=9744 ErrPkts=0 | Peak=-30.2 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[9.75s] State=Streaming | GoodPkts=10000 ErrPkts=0 | Peak=-31.6 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+[10.00s] State=Streaming | GoodPkts=10248 ErrPkts=0 | Peak=-32.1 dBFS | Live: MiC (48000 Hz) -> CABLE Input (VB-Audio Virtual Cable) (48000 Hz) | Denoise OFF | DenoiseFrames=0
+MiC stream stopped cleanly.

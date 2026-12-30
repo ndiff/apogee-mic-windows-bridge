@@ -41,18 +41,21 @@ try {
         $bridgeLog = Join-Path $ev ("m5-bridge-" + $mode + ".txt")
         $recLog = Join-Path $ev ("m5-record-" + $mode + ".txt")
         $playerLog = Join-Path $ev ("m5-player-" + $mode + ".txt")
-        $bridgeArgs = "--selftest 22"
+        $bridgeArgs = "--selftest 26"
         if ($mode -eq "off") { $bridgeArgs += " --no-denoise" }
         Write-Host "=== mode=$mode ==="
         $bridge = Start-Proc (Join-Path $root "ApogeeMicBridge.exe") $bridgeArgs
         Start-Sleep -Seconds 1
-        $rec = Start-Proc (Join-Path $root "tools\CableRecord.exe") ("16 `"CABLE Output`" `"$wav`"")
+        $rec = Start-Proc (Join-Path $root "tools\CableRecord.exe") ("20 `"CABLE Output`" `"$wav`"")
         Start-Sleep -Milliseconds 250
         $player = Start-Proc "powershell" ("-NoProfile -Command `"(New-Object System.Media.SoundPlayer '$stim').PlaySync()`"")
         $recCode = Wait-And-Log $rec $recLog
         $playerCode = Wait-And-Log $player $playerLog
         $bridgeCode = Wait-And-Log $bridge $bridgeLog
         Write-Host "mode=$mode recExit=$recCode playerExit=$playerCode bridgeExit=$bridgeCode wavBytes=$((Get-Item $wav).Length)"
+        if ($recCode -ne 0 -or $playerCode -ne 0 -or $bridgeCode -ne 0) {
+            throw "mode=$mode failed: rec=$recCode player=$playerCode bridge=$bridgeCode"
+        }
     }
 
     python tools\analyze_live.py (Join-Path $ev "m5-live-off.wav") (Join-Path $ev "m5-live-on.wav") `

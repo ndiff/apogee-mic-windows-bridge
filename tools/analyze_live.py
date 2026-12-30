@@ -3,7 +3,9 @@
 
 Usage: analyze_live.py <off.wav> <on.wav> <out.json> [out.txt]
 Reports per-second RMS dBFS, band RMS (ambient 0-3s, noise 4-11s,
-tone 12-14s, tail 14-16s), noise reduction, clipping and dropout counts.
+tone 12-14s, speech 16-18s, tail 18-20s), noise reduction, clipping and
+dropout counts. -144.0 is a sentinel for exact digital silence (zero energy),
+not a measured RMS floor.
 """
 import json
 import math
@@ -57,7 +59,8 @@ def analyze(path):
                 ambient_0_3=round(rms_db(s[0:3 * sr]), 2),
                 noise_4_11=round(rms_db(s[4 * sr:11 * sr]), 2),
                 tone_12_14=round(rms_db(s[12 * sr:14 * sr]), 2),
-                tail_14_16=round(rms_db(s[14 * sr:16 * sr]), 2),
+                speech_16_18=round(rms_db(s[16 * sr:18 * sr]), 2),
+                tail_18_20=round(rms_db(s[18 * sr:20 * sr]), 2),
                 per_second_dbfs=per_sec)
 
 
@@ -68,6 +71,7 @@ def main():
     result = dict(off=off, on=on,
                   noise_reduction_db=delta,
                   tone_delta_db=round(off["tone_12_14"] - on["tone_12_14"], 2),
+                  speech_delta_db=round(off["speech_16_18"] - on["speech_16_18"], 2),
                   ambient_delta_db=round(off["ambient_0_3"] - on["ambient_0_3"], 2))
     text = json.dumps(result, ensure_ascii=False, indent=2)
     print(text)
@@ -79,6 +83,8 @@ def main():
             "on : " + ", ".join("%s=%s" % (k, v) for k, v in on.items() if k != "per_second_dbfs"),
             "noise_reduction_db (4-11 s) = %.2f dB" % delta,
             "tone_delta_db (12-14 s) = %.2f dB (positive = ON attenuated tone)" % result["tone_delta_db"],
+            "speech_delta_db (16-18 s, upstream golden speech) = %.2f dB (positive = ON attenuated speech)" % result["speech_delta_db"],
+            "NOTE: -144.0 dBFS is a digital-silence sentinel (zero energy), not a measured noise floor.",
             "OFF per-second dBFS: " + " ".join(str(x) for x in off["per_second_dbfs"]),
             "ON  per-second dBFS: " + " ".join(str(x) for x in on["per_second_dbfs"]),
         ]

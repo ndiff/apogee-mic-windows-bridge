@@ -6,6 +6,8 @@ Timeline (16 s, 48 kHz, 16-bit mono):
   3-12 s  : band-limited broadband noise (stationary noise floor test)
   12-14 s : 440 Hz + 1 kHz tone bursts (tonal/VAD preservation check)
   14-16 s : silence (recovery)
+  16-18 s : real-speech segment from upstream RNNoise golden noise.pcm (speech preservation)
+  18-20 s : silence (recovery)
 """
 import math
 import os
@@ -14,8 +16,10 @@ import struct
 import sys
 
 SR = 48000
-DUR = 16
+DUR = 20
 AMP = 0.22
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SPEECH_PCM = os.path.normpath(os.path.join(REPO, "..", "rnnoise-research", "reference", "testdata", "noise.pcm"))
 
 
 def one_pole_lp(x, alpha):
@@ -37,6 +41,8 @@ def main():
     noise = [v - h for v, h in zip(lp, hp)]
     rms = math.sqrt(sum(v * v for v in noise) / n)
     noise = [v / rms * AMP for v in noise]
+    sb = open(SPEECH_PCM, "rb").read()
+    speech = struct.unpack("<%dh" % (len(sb) // 2), sb)
     samples = []
     for i in range(n):
         t = i / SR
@@ -47,6 +53,11 @@ def main():
             burst = int((t - 12.0) * 2) % 2 == 0
             v = AMP * 0.7 * (0.6 * math.sin(2 * math.pi * 440 * t) +
                              0.4 * math.sin(2 * math.pi * 1000 * t)) if burst else 0.0
+        elif 16.0 <= t < 18.0:
+            k = int((t - 16.0) * SR)
+            # Scale so speech (~-27 dBFS raw) clearly exceeds the -43 dBFS room
+            # floor; VAD must pass it rather than gate it as stationary noise.
+            v = speech[k] / 32768.0 * 0.85 if k < len(speech) else 0.0
         else:
             v = 0.0
         samples.append(int(max(-32767, min(32767, v * 32767))))
