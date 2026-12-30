@@ -1,0 +1,25 @@
+CableRecord starting, args=3
+initializing COM...
+COM initialized
+MixFormat: 48000 Hz, 2 ch, 32-bit (tag 0xFFFE, float=True)
+Device period: default=100000 min=30000 (hns)
+Buffer size: 1056 frames, capturing 16s -> D:\WIN11�ļ�\�ĵ�\deepseek-harness\default-workspace\apogee-mic-windows-bridge\loop\evidence\m5-live-off.wav
+Captured 768000 frames (16.0s, elapsed 16.0s)
+  second 0: RMS -37.0 dBFS (48000 samples)
+  second 1: RMS -41.3 dBFS (48000 samples)
+  second 2: RMS -36.8 dBFS (48000 samples)
+  second 3: RMS -31.0 dBFS (48000 samples)
+  second 4: RMS -27.9 dBFS (48000 samples)
+  second 5: RMS -28.6 dBFS (48000 samples)
+  second 6: RMS -27.0 dBFS (48000 samples)
+  second 7: RMS -28.0 dBFS (48000 samples)
+  second 8: RMS -28.8 dBFS (48000 samples)
+  second 9: RMS -29.0 dBFS (48000 samples)
+  second 10: RMS -27.6 dBFS (48000 samples)
+  second 11: RMS -28.7 dBFS (48000 samples)
+  second 12: RMS -30.1 dBFS (48000 samples)
+  second 13: RMS -30.7 dBFS (48000 samples)
+  second 14: RMS -22.8 dBFS (48000 samples)
+  second 15: RMS -27.0 dBFS (48000 samples)
+Overall RMS: -28.5 dBFS
+WAV written: D:\WIN11�ļ�\�ĵ�\deepseek-harness\default-workspace\apogee-mic-windows-bridge\loop\evidence\m5-live-off.wav (1536044 bytes)

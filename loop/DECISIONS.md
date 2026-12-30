@@ -24,6 +24,7 @@ int16 域对 golden 参考：`noise` maxAbsDiff=2 LSB / SNR=33.16 dB；`sweep` m
 
 1. 对原版 C golden int16 向量：`maxAbsDiff ≤ 2 LSB`，`nonFinite == 0`；`silence` 要求逐样本 0 差异；`sweep` 要求 `SNR ≥ 60 dB`，`noise` 要求 `SNR ≥ 30 dB`（实测 33.16 dB）。
 2. VAD 概率差阈值按原版参考校准为 `≤ 2e-3`（实测最大 1.269e-3），并同时保留「与精确除法 C 诊断变体差 ≤ 1e-5」（实测 1.520e-5 边界，记为 ≤ 2e-5）作为数学一致性佐证。
+   VAD 参考向量已固化到 `../../rnnoise-research/reference/testdata/{noise,sweep,silence}_vad.f32`，`TestVad` 单元测试强制执行 `≤ 2e-3`。
 3. 不追求与 `_mm_rcp_ps` 逐位相同；浮点域「≤1e-4 / ≥60 dB」仅适用于精确除法数学语义，不对原版 SIMD 构建成立。
 
 ## ADR-002: 权重内嵌与 SHA-256 校验
@@ -38,3 +39,15 @@ int16 域对 golden 参考：`noise` maxAbsDiff=2 LSB / SNR=33.16 dB；`sweep` m
 - 日期：2026-12-30，M2-3/M4-1
 - 决定：RNNoise 固定 480 样本/帧（10 ms），在 WASAPI 渲染循环前插入 `DenoiseStage`（`DefaultCapacity=4096` 帧，输入队列 FIFO）；欠载时写静音并重置 prime 状态，溢出时抛 `InvalidOperationException`（由上层先保证帧数）。仅当 WASAPI 目标为 48 kHz 且模型可用时启用，其它采样率自动旁路并在状态栏/托盘显示 `Denoise N/A (48 kHz only)`。
 - 理由：渲染回调产出长度任意（framesToWrite 不固定），不能直接调用固定帧长的 denoiser；保留旁路路径逐位不变作为安全回退（托盘可随时关闭降噪）。
+
+## ADR-004: 修复实时支路归一化/int16 标度错配（M5-1 现场发现）
+
+- 日期：2026-12-30，M5-1；由现场录音对比暴露，后经离线复现确认。
+- 现象：首次 M5-1 录音中 `Denoise ON` 与 `OFF` 的宽带噪声段 RMS 几乎相同（0.33 dB 差异），而同一段 `OFF` WAV 离线送入 C# / C 参考 denoiser 可降噪 16.00 dB。
+- 根因：`ApogeeMicBridge.cs` 的 `_ring` 保存归一化 `[-1,1]` 浮点（USB 样本除以 32768/8388608 后施加数字增益），但 `RnnoiseDenoiser.ProcessFrame` 遵循上游 C 接口，输入/输出均为 **int16 标度**浮点（约 `[-32768,32767]`）。直接把归一化样本送入 denoiser 使其能量远低于 `E < 0.04` 静音捷径门槛，RNN 与谱增益完全未生效；输出又按归一化值写回 WASAPI，等效于旁路。
+- 修复：
+  - 送入 `DenoiseStage.InputFrame` 前乘以 `32768.0f`；
+  - float32 WASAPI 输出把 `mono[f]` 乘以 `1.0f / 32768.0f`；
+  - 16-bit PCM 输出直接对 int16 标度的 `mono[f]` 四舍五入并钳位到 `[-32767,32767]`。
+- 复测：同一受控声学激励下宽带噪声段（4–11 s）由 `-28.08 dBFS` 降至 `-61.58 dBFS`，降噪 **33.50 dB**；0 clipping，`ErrPkts=0`，`GoodPkts` 持续增长，3428 个降噪帧 / 22 s。纯稳态单音被 attenuate 18.59 dB 属 RNNoise 对稳态音的预期行为（非语音）；语音/噪声黄金向量 VAD 最大 0.820/0.942、静音 0.000，证明语音段 VAD 正常。
+- 教训：离线 golden 使用 int16 PCM 输入，掩盖了实时支路与 `_ring` 的标度约定差异；今后任何插入 DSP 的实时支路都必须做「同一段现场输入离线 vs 实时」对比（本次即 `loop/evidence/m5-off.pcm` 离线 C 参考对照）。

@@ -41,6 +41,7 @@ namespace Rnnoise
             TestResetDeterminism(model, dataDir);
             TestStage(model, dataDir);
             TestGolden(model, dataDir);
+            TestVad(model, dataDir);
             TestModelIntegrity(modelPath);
             TestPerformance(model, dataDir);
 
@@ -257,6 +258,41 @@ namespace Rnnoise
                 else if (name == "sweep") ok = (maxDiff <= 2 && snr >= 60.0 && nan == 0);
                 else ok = (maxDiff <= 2 && snr >= 30.0 && nan == 0);
                 Check("golden " + name, ok, string.Format("frames={0} mismatch={1}/{2} ({3:P2}) maxAbsDiff={4} LSB SNR={5:F2} dB nonFinite={6}", frames, mismatch, n, (double)mismatch / n, maxDiff, snr, nan));
+            }
+        }
+
+        // 6b. VAD probability vs C reference (float32 dumps, calibrated in DECISIONS.md ADR-001).
+        private static void TestVad(RnnoiseModel model, string dataDir)
+        {
+            foreach (string name in new string[] { "noise", "sweep", "silence" })
+            {
+                string inp = Path.Combine(dataDir, name + ".pcm");
+                string vadp = Path.Combine(dataDir, name + "_vad.f32");
+                if (!File.Exists(inp) || !File.Exists(vadp))
+                {
+                    Check("VAD " + name, false, "missing " + vadp);
+                    continue;
+                }
+                byte[] vb = File.ReadAllBytes(vadp);
+                float[] refVad = new float[vb.Length / 4];
+                for (int i = 0; i < refVad.Length; i++) refVad[i] = BitConverter.ToSingle(vb, i * 4);
+                short[] input = ReadPcm(inp);
+                RnnoiseDenoiser d = new RnnoiseDenoiser(model);
+                float[] fin = new float[480], fout = new float[480];
+                int frames = Math.Min(input.Length / 480, refVad.Length);
+                float maxDiff = 0f;
+                int nonFinite = 0;
+                for (int f = 0; f < frames; f++)
+                {
+                    for (int i = 0; i < 480; i++) fin[i] = input[f * 480 + i];
+                    float vad = d.ProcessFrame(fin, fout);
+                    if (float.IsNaN(vad) || float.IsInfinity(vad)) { nonFinite++; continue; }
+                    float diff = Math.Abs(vad - refVad[f]);
+                    if (diff > maxDiff) maxDiff = diff;
+                }
+                Check("VAD " + name, maxDiff <= 2e-3f && nonFinite == 0,
+                    string.Format("frames={0} maxAbsDiff={1:E3} (calibrated threshold 2e-3) nonFinite={2}",
+                        frames, maxDiff, nonFinite));
             }
         }
 

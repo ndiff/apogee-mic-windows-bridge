@@ -1225,9 +1225,11 @@ namespace ApogeeMicBridge
                                     {
                                         int i0 = (int)phase;
                                         double frac = phase - i0;
-                                        float s0 = _ring.Peek(i0);
-                                        float s1 = _ring.Peek(i0 + 1);
-                                        fin[n] = (float)(s0 + (s1 - s0) * frac);
+                                    float s0 = _ring.Peek(i0);
+                                    float s1 = _ring.Peek(i0 + 1);
+                                    // _ring stores normalized [-1,1] floats; RNNoise expects
+                                    // int16-scale float samples (as rnnoise_process_frame in C).
+                                    fin[n] = (float)((s0 + (s1 - s0) * frac) * 32768.0f);
                                         phase += step;
                                         int adv = (int)phase;
                                         if (adv > 0)
@@ -1245,7 +1247,7 @@ namespace ApogeeMicBridge
                                     int idx = 0;
                                     for (uint f = 0; f < framesToWrite; f++)
                                     {
-                                        float val = mono[f];
+                                        float val = mono[f] * (1.0f / 32768.0f);
                                         for (int c = 0; c < outCh; c++) outFloats[idx++] = val;
                                     }
                                     Marshal.Copy(outFloats, 0, pData, (int)(framesToWrite * outCh));
@@ -1255,8 +1257,7 @@ namespace ApogeeMicBridge
                                     int idx = 0;
                                     for (uint f = 0; f < framesToWrite; f++)
                                     {
-                                        float val = mono[f];
-                                        short s16 = (short)Math.Max(-32767, Math.Min(32767, (int)(val * 32767.0f)));
+                                        short s16 = (short)Math.Max(-32767, Math.Min(32767, (int)Math.Round(mono[f])));
                                         for (int c = 0; c < outCh; c++) outPcm16[idx++] = s16;
                                     }
                                     Marshal.Copy(outPcm16, 0, pData, (int)(framesToWrite * outCh));
