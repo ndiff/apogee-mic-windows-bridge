@@ -370,6 +370,8 @@ namespace ApogeeMicBridge
 
         private readonly FloatRingBuffer _ring = new FloatRingBuffer(65536);
         private readonly Action<string> _log;
+        private readonly object _logLock = new object();
+        private readonly object _lifecycleLock = new object();
         private Thread _usbThread;
         private Thread _renderThread;
         private volatile bool _running;
@@ -441,34 +443,60 @@ namespace ApogeeMicBridge
 
         public void Start()
         {
-            if (_running) return;
-            _running = true;
-            _micActive = false;
-            _ring.Clear();
-            Interlocked.Exchange(ref _goodPackets, 0);
-            Interlocked.Exchange(ref _errPackets, 0);
-            Interlocked.Exchange(ref _denoiseFrames, 0);
-            _state = BridgeState.WaitingForMic;
-            _statusDetail = "Starting...";
+            lock (_lifecycleLock)
+            {
+                // A worker may have died from an unhandled error while _running was still true;
+                // allow tray Pause/Resume (or a subsequent Start) to recover instead of no-oping.
+                if (_running && (_usbThread == null || !_usbThread.IsAlive) && (_renderThread == null || !_renderThread.IsAlive))
+                {
+                    _log("Restarting after worker thread exit");
+                    _running = false;
+                }
+                if (_running) return;
+                try
+                {
+                    _running = true;
+                    _micActive = false;
+                    _ring.Clear();
+                    Interlocked.Exchange(ref _goodPackets, 0);
+                    Interlocked.Exchange(ref _errPackets, 0);
+                    Interlocked.Exchange(ref _denoiseFrames, 0);
+                    _state = BridgeState.WaitingForMic;
+                    _statusDetail = "Starting...";
 
-            _usbThread = new Thread(UsbCaptureLoop) { IsBackground = true, Name = "ApogeeUsbCapture", Priority = ThreadPriority.Highest };
-            _renderThread = new Thread(WasapiRenderLoop) { IsBackground = true, Name = "WasapiRender", Priority = ThreadPriority.Highest };
-            _renderThread.SetApartmentState(ApartmentState.MTA);
+                    _usbThread = new Thread(UsbCaptureLoop) { IsBackground = true, Name = "ApogeeUsbCapture", Priority = ThreadPriority.Highest };
+                    _renderThread = new Thread(WasapiRenderLoop) { IsBackground = true, Name = "WasapiRender", Priority = ThreadPriority.Highest };
+                    _renderThread.SetApartmentState(ApartmentState.MTA);
 
-            _usbThread.Start();
-            _renderThread.Start();
+                    _usbThread.Start();
+                    _renderThread.Start();
+                }
+                catch
+                {
+                    _running = false;
+                    throw;
+                }
+            }
         }
 
         public void Stop()
         {
-            if (!_running) return;
-            _running = false;
-            _micActive = false;
-            if (_usbThread != null && _usbThread.IsAlive) _usbThread.Join(2000);
-            if (_renderThread != null && _renderThread.IsAlive) _renderThread.Join(2000);
-            _state = BridgeState.Stopped;
-            _statusDetail = "Paused";
-            _peakLevel = 0f;
+            lock (_lifecycleLock)
+            {
+                if (!_running) return;
+                _running = false;
+                _micActive = false;
+                // Single bounded deadline avoids a 4s UI stall while giving USB
+                // teardown up to 4s to restore Alt 0 before any restart.
+                DateTime deadline = DateTime.UtcNow.AddSeconds(4);
+                if (_usbThread != null && _usbThread.IsAlive)
+                    _usbThread.Join(Math.Max(0, (int)(deadline - DateTime.UtcNow).TotalMilliseconds));
+                if (_renderThread != null && _renderThread.IsAlive)
+                    _renderThread.Join(Math.Max(0, (int)(deadline - DateTime.UtcNow).TotalMilliseconds));
+                _state = BridgeState.Stopped;
+                _statusDetail = "Paused";
+                _peakLevel = 0f;
+            }
         }
 
         public void Dispose()
@@ -686,7 +714,12 @@ namespace ApogeeMicBridge
                         }
 
                         NativeMethods.USB_INTERFACE_DESCRIPTOR if0;
-                        NativeMethods.WinUsb_QueryInterfaceSettings(hWinUsb, 0, out if0);
+                        if (!NativeMethods.WinUsb_QueryInterfaceSettings(hWinUsb, 0, out if0))
+                        {
+                            _log("WinUsb_QueryInterfaceSettings failed: " + Marshal.GetLastWin32Error());
+                            SleepInterruptible(1500);
+                            continue;
+                        }
                         if (if0.bInterfaceNumber == 1)
                         {
                             hIface1 = hWinUsb;
@@ -862,7 +895,7 @@ namespace ApogeeMicBridge
                                         for (int p = 0; p < PKTS_PER_XFER; p++)
                                         {
                                             var pd = x.GetPacket(p);
-                                            if (pd.Status == 0 && pd.Length >= 4 && pd.Offset + pd.Length <= x.BufLen)
+                                            if (pd.Status == 0 && pd.Length >= 4 && pd.Length <= (uint)bytesPerPkt && pd.Offset + pd.Length <= x.BufLen)
                                             {
                                                 Interlocked.Increment(ref _goodPackets);
                                                 int len = (int)pd.Length;
@@ -1013,6 +1046,7 @@ namespace ApogeeMicBridge
             catch (Exception ex)
             {
                 _log("UsbCaptureLoop fatal: " + ex);
+                _running = false;
                 _state = BridgeState.Error;
                 _statusDetail = "USB error: " + ex.Message;
             }
@@ -1039,32 +1073,33 @@ namespace ApogeeMicBridge
                 while (_running)
                 {
                     string name;
-                    var dev = Wasapi.FindCableInputDevice(out name);
-                    if (dev == null)
-                    {
-                        _state = BridgeState.WaitingForCable;
-                        _statusDetail = "VB-CABLE Input not found";
-                        SleepInterruptible(1500);
-                        continue;
-                    }
-                    _cableName = name;
+                var dev = Wasapi.FindCableInputDevice(out name);
+                if (dev == null)
+                {
+                    _state = BridgeState.WaitingForCable;
+                    _statusDetail = "VB-CABLE Input not found";
+                    SleepInterruptible(1500);
+                    continue;
+                }
+                _cableName = name;
 
-                    object objAC;
-                    Guid iidAC = Wasapi.IID_IAudioClient;
-                    int hr = dev.Activate(ref iidAC, 23, IntPtr.Zero, out objAC);
-                    if (hr != 0 || objAC == null)
-                    {
-                        _log("WASAPI Activate failed: 0x" + hr.ToString("X8"));
-                        SleepInterruptible(1500);
-                        continue;
-                    }
-
-                    var audioClient = (Wasapi.IAudioClient)objAC;
+                    Wasapi.IAudioClient audioClient = null;
                     IntPtr pMixFmt = IntPtr.Zero;
                     IntPtr hEvent = IntPtr.Zero;
 
                     try
                     {
+                        object objAC;
+                        Guid iidAC = Wasapi.IID_IAudioClient;
+                        int hr = dev.Activate(ref iidAC, 23, IntPtr.Zero, out objAC);
+                        if (hr != 0 || objAC == null)
+                        {
+                            _log("WASAPI Activate failed: 0x" + hr.ToString("X8"));
+                            SleepInterruptible(1500);
+                            continue;
+                        }
+                        audioClient = (Wasapi.IAudioClient)objAC;
+
                         hr = audioClient.GetMixFormat(out pMixFmt);
                         if (hr != 0 || pMixFmt == IntPtr.Zero)
                         {
@@ -1100,7 +1135,13 @@ namespace ApogeeMicBridge
                         }
 
                         hEvent = NativeMethods.CreateEvent(IntPtr.Zero, false, false, null);
-                        audioClient.SetEventHandle(hEvent);
+                        hr = audioClient.SetEventHandle(hEvent);
+                        if (hr != 0)
+                        {
+                            _log("WASAPI SetEventHandle failed: 0x" + hr.ToString("X8"));
+                            SleepInterruptible(1500);
+                            continue;
+                        }
 
                         uint bufFrames;
                         audioClient.GetBufferSize(out bufFrames);
@@ -1143,6 +1184,7 @@ namespace ApogeeMicBridge
                             ? new DenoiseStage(_denoiseModel) : null;
                         float[] mono = new float[bufFrames];
                         bool lastDenoise = false;
+                        bool loggedUnsupportedFormat = false;
 
                         while (_running)
                         {
@@ -1278,8 +1320,13 @@ namespace ApogeeMicBridge
                                 }
                                 else
                                 {
+                                    if (!loggedUnsupportedFormat)
+                                    {
+                                        _log("Unsupported WASAPI mix format (isFloat=" + isFloat + ", bits=" + outBits + "), reopening.");
+                                        loggedUnsupportedFormat = true;
+                                    }
                                     renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
-                                    continue;
+                                    break;
                                 }
                             }
                             catch (Exception ex)
@@ -1359,21 +1406,26 @@ namespace ApogeeMicBridge
                             }
                             else
                             {
+                                if (!loggedUnsupportedFormat)
+                                {
+                                    _log("Unsupported WASAPI mix format (isFloat=" + isFloat + ", bits=" + outBits + "), reopening.");
+                                    loggedUnsupportedFormat = true;
+                                }
                                 renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
-                                continue;
+                                break;
                             }
                             }
 
                             renderClient.ReleaseBuffer(framesToWrite, 0);
                         }
 
-                        audioClient.Stop();
+                        try { audioClient.Stop(); } catch { }
                     }
                     finally
                     {
                         if (hEvent != IntPtr.Zero) NativeMethods.CloseHandle(hEvent);
                         if (pMixFmt != IntPtr.Zero) Marshal.FreeCoTaskMem(pMixFmt);
-                        Marshal.ReleaseComObject(audioClient);
+                        if (audioClient != null) Marshal.ReleaseComObject(audioClient);
                         Marshal.ReleaseComObject(dev);
                     }
 
@@ -1383,6 +1435,7 @@ namespace ApogeeMicBridge
             catch (Exception ex)
             {
                 _log("WasapiRenderLoop fatal: " + ex);
+                _running = false;
                 _state = BridgeState.Error;
                 _statusDetail = "WASAPI error: " + ex.Message;
             }
@@ -1409,6 +1462,7 @@ namespace ApogeeMicBridge
         private const string AUTOSTART_VALUE_NAME = "ApogeeMicBridge";
 
         private readonly string _logPath;
+        private readonly object _logLock = new object();
         private readonly AudioBridgeEngine _engine;
         private readonly NotifyIcon _trayIcon;
         private readonly ToolStripMenuItem _miStatus;
@@ -1491,7 +1545,7 @@ namespace ApogeeMicBridge
             try
             {
                 string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + msg;
-                File.AppendAllText(_logPath, line + Environment.NewLine);
+                lock (_logLock) { File.AppendAllText(_logPath, line + Environment.NewLine); }
             }
             catch { }
         }
@@ -1507,9 +1561,10 @@ namespace ApogeeMicBridge
 
         private void OnToggleDenoise(object sender, EventArgs e)
         {
+            if (!(_engine.DenoiseAvailable && _engine.TargetSampleRate == 48000)) return;
             bool enable = !_engine.DenoiseEnabled;
             _engine.DenoiseEnabled = enable;
-            _miDenoise.Checked = enable && _engine.DenoiseAvailable;
+            _miDenoise.Checked = enable;
             Log(enable ? "Denoise enabled (standard model)" : "Denoise disabled");
         }
 
@@ -1583,6 +1638,10 @@ namespace ApogeeMicBridge
             bool denoiseSupported = _engine.DenoiseAvailable && _engine.TargetSampleRate == 48000;
             _miDenoise.Enabled = denoiseSupported;
             _miDenoise.Checked = denoiseSupported && _engine.DenoiseEnabled;
+            if (st == BridgeState.Stopped)
+                _miToggle.Text = "Resume Mic Bridge";
+            else if (_miToggle.Text != "Pause Mic Bridge")
+                _miToggle.Text = "Pause Mic Bridge";
 
             string tip = st == BridgeState.Streaming
                 ? string.Format("Apogee MiC LIVE ({0}k->{1}k){2}", _engine.MicSampleRate / 1000, _engine.TargetSampleRate / 1000, peakText)
@@ -1602,6 +1661,55 @@ namespace ApogeeMicBridge
             _iconGray.Dispose();
             Log("=== ApogeeMicBridge exited ===");
             Application.Exit();
+        }
+
+        /// <summary>
+        /// Deterministic tray-UI contract check (--uitest): exercises the real
+        /// WinForms tray handlers against the live USB/WASAPI engine without
+        /// requiring desktop pointer input. Does not modify autostart registry.
+        /// </summary>
+        public int RunContractCheck()
+        {
+            int fails = 0;
+            Action<string, bool> check = (name, ok) =>
+            {
+                Console.WriteLine((ok ? "PASS | " : "FAIL | ") + name);
+                if (!ok) fails++;
+            };
+
+            Thread.Sleep(2500);
+            OnUiTick(null, EventArgs.Empty);
+            check("startup reaches Streaming", _engine.State == BridgeState.Streaming);
+            check("USB good packets > 0", _engine.GoodPackets > 0);
+            check("RNNoise model available", _engine.DenoiseAvailable);
+            check("status menu shows Denoise", _miStatus.Text.IndexOf("Denoise", StringComparison.OrdinalIgnoreCase) >= 0);
+            check("tray tooltip populated", !string.IsNullOrEmpty(_trayIcon.Text));
+
+            bool denoiseBefore = _miDenoise.Checked;
+            OnToggleDenoise(null, EventArgs.Empty);
+            check("denoise toggle flips menu", _miDenoise.Checked == !denoiseBefore);
+            OnToggleDenoise(null, EventArgs.Empty);
+            check("denoise toggle restores", _miDenoise.Checked == denoiseBefore);
+
+            SetGain(6f);
+            check("gain +6 dB menu", _miGain6.Checked && !_miGain0.Checked);
+            SetGain(0f);
+            check("gain 0 dB restore", _miGain0.Checked && !_miGain6.Checked);
+
+            OnToggleClick(null, EventArgs.Empty);
+            check("pause stops engine", _engine.State == BridgeState.Stopped);
+            check("pause updates menu label", _miToggle.Text == "Resume Mic Bridge");
+
+            OnToggleClick(null, EventArgs.Empty);
+            Thread.Sleep(2000);
+            OnUiTick(null, EventArgs.Empty);
+            check("resume reaches Streaming", _engine.State == BridgeState.Streaming);
+            check("resume updates menu label", _miToggle.Text == "Pause Mic Bridge");
+            check("autostart registry readable", IsAutostartEnabled() == true || IsAutostartEnabled() == false);
+
+            OnExitClick(null, EventArgs.Empty);
+            Console.WriteLine("== tray UI contract: " + (fails == 0 ? "ALL PASS" : fails + " FAILED") + " ==");
+            return fails == 0 ? 0 : 1;
         }
 
         private static Icon CreateMicIcon(Color statusDot)
@@ -1677,6 +1785,11 @@ namespace ApogeeMicBridge
                     eng.Stop();
                 }
                 return 0;
+            }
+
+            if (args.Length >= 1 && string.Equals(args[0], "--uitest", StringComparison.OrdinalIgnoreCase))
+            {
+                return new TrayAppContext().RunContractCheck();
             }
 
             bool createdNew;

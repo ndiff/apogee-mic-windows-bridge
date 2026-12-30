@@ -1,0 +1,15 @@
+You are doing an independent, grounded code review of a Windows C# user-mode audio bridge (ApogeeMicBridge.exe). You have NO tools; all source is inlined below with real line numbers. Do NOT invent code you cannot see. Cite `file:line` for every finding.
+
+Goal: judge whether the APP's overall runtime logic can actually run end-to-end in normal tray-GUI usage, and find real bugs (crash, race, deadlock, resource leak, wrong state transitions, audio corruption, tray/menu errors, startup/exit issues, USB/WASAPI reopen failures, denoise toggle errors). Distinguish:
+- C1/C2 = correctness/crash bugs with concrete repro path
+- M1/M2 = maintainability or minor robustness issues
+- m1/m2 = nitpicks
+
+Specifically trace these paths using the inlined code:
+1. Program.Main → Mutex → TrayAppContext constructor → AudioBridgeEngine constructor → Start() → UI timer.
+2. UsbCaptureLoop: device detection, Alt 1, isochronous transfer lifecycle, error/reconnect, Alt 0 cleanup.
+3. WasapiRenderLoop: device open, mix-format check, PI resampler, ring buffer underrun/overflow, denoise ON/OFF branch, toggle reset, exception handling, device loss reopen.
+4. Tray UI: pause/resume, digital gain, denoise toggle, autostart, exit/dispose.
+5. Interaction between threads (_running, _micActive, _ring, volatile fields, COM object lifetime).
+
+End with a short verdict: PASS / PASS_WITH_NOTES / FAIL, plus the top prioritized actionable list. Keep under 4000 words.

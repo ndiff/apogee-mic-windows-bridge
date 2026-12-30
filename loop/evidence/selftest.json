@@ -1,13 +1,13 @@
 {
     "seconds_requested":  10,
-    "wall_seconds":  10.35,
+    "wall_seconds":  10.39,
     "exit_code":  0,
-    "cpu_ms_total":  1859.4,
-    "cpu_percent_of_one_core":  17.96,
-    "cpu_percent_of_system":  1.12,
+    "cpu_ms_total":  1921.9,
+    "cpu_percent_of_one_core":  18.5,
+    "cpu_percent_of_system":  1.16,
     "logical_cpus":  16,
     "denoise_status":  "ON",
-    "good_packets":  10192,
+    "good_packets":  10208,
     "error_packets":  0,
     "error_like_lines":  0,
     "log":  "selftest.log"

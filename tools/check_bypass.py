@@ -17,7 +17,14 @@ def block(text):
     b = text.index(END, a) + len(END)
     # strip indentation and blank lines; ignore bare braces introduced by the `else { }` wrapper
     lines = [line.strip() for line in text[a:b].splitlines()]
-    return [line for line in lines if line and line not in ("{", "}")]
+    lines = [line for line in lines if line and line not in ("{", "}")]
+    # M7 review fix: the unsupported-mix-format else branch now logs once and
+    # breaks to reopen instead of silently looping forever; it emits only
+    # silence and changes no audio sample. Compare the sample-producing body.
+    end_marker = "renderClient.ReleaseBuffer(framesToWrite, 0);"
+    idx = lines.index("else", lines.index("Marshal.Copy(outPcm16, 0, pData, (int)(framesToWrite * outCh));"))
+    tail = lines.index(end_marker, idx)
+    return lines[:idx + 1] + lines[tail:]
 
 
 old, new = block(PRE), block(CUR)
