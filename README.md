@@ -1,0 +1,265 @@
+<p align="center">
+  <img src="assets/apogee_mic_round.png" alt="Apogee MiC Windows Bridge" width="128" />
+</p>
+
+# Apogee MiC Windows Bridge (original MiC adaptation)
+
+A lightweight, zero-dependency, **user-mode Windows audio bridge** that brings the
+legacy "Mac/iOS-only" **original Apogee MiC** (`VID_0C60&PID_000B`, firmware
+`REV_0202`, native **48 kHz**) back to life on **Windows 10 and Windows 11** —
+**without** disabling Secure Boot, **without** Test Signing Mode, and **without**
+any custom kernel drivers. It also keeps the upstream support for the
+**MiC 96k** (`PID_001B`, `REV_0201`, 96 kHz).
+
+> This local copy is an adaptation of
+> [`Citizenyolo/apogee-mic-96k-windows-bridge`](https://github.com/Citizenyolo/apogee-mic-96k-windows-bridge)
+> (MIT, v1.0.0) for the original MiC. The pristine upstream snapshot is kept in
+> `../_upstream/`; the local code adds runtime sample-rate / subframe-width
+> detection so one binary serves both devices. See
+> [`../FINDINGS.md`](../FINDINGS.md) for the hardware evidence and port history.
+
+## Verified on this machine (2026-12-30)
+
+- Hardware: original Apogee MiC, `USB\VID_0C60&PID_000B&REV_0202`,
+  friendly name `MiC` (instance `USB\VID_0C60&PID_000B\7&2AE9978&0&2`, Status OK).
+- Bridge detected the stream as **48,000 Hz, 4-byte subframes, EP 0x82,
+  MaxPkt=192, 24-in-32 MSB-aligned** (bytes 1..3).
+- Speech acceptance: 10 s capture from `CABLE Output` gave per-second RMS
+  -16.3…-27.6 dBFS against a -48.7 dBFS silence baseline, peak -0.6 dBFS;
+  the recording was played back and confirmed by the user as clear, complete,
+  and identical to what was said.
+- Stability: 60 s continuous capture, 2,880,000 frames (48 kHz × 60 s) with
+  **zero dropped frames**, peak -4.4 dBFS; bridge process ran from 08:47 to
+  13:36 with no error entries in `%LocalAppData%\ApogeeMicBridge\bridge.log`.
+
+---
+
+## Why This Exists
+
+According to Apogee's official documentation, only later hardware revisions of
+the **MiC 96k** (`REV_0302` and `REV_0303`) support Windows; the original
+MiC/JAM are Mac/iOS-only, and other firmware versions cannot be updated to be
+Windows-compatible.
+
+When you plug an original MiC into Windows 10/11:
+- Device Manager reports **"This device is working properly"** under Microsoft's
+  generic `usbaudio.sys`.
+- Sound Control Panel shows `Microphone (MiC)` **without a level meter bar**.
+- Recording apps fail with *"No audio input source available"*
+  (`IAudioClient::GetMixFormat` returns `E_NOTIMPL` / `AUDCLNT_E_NO_MIXFORMAT`).
+
+### The Root Cause (Hardware USB Descriptor Inspection)
+The original MiC is a pure **USB Audio Class 1.0 (UAC 1.0)** PCM microphone
+(`EP 0x82`, 1 channel, 24-bit / 48 kHz in 4-byte slots). Windows' `usbaudio.sys`
+rejects its format descriptor for strict UAC 1.0 validation reasons that macOS
+Core Audio ignores:
+1. **`bSubframeSize = 4`, `bBitResolution = 24`**: 24-bit PCM packed
+   MSB-aligned inside a 4-byte (32-bit) container. Windows UAC 1.0
+   `usbaudio.sys` expects 3-byte subframes for 24-bit audio.
+2. **`bNrChannels = 1`, `wChannelConfig = 0x0003`**: Two channel mask bits
+   (Left + Right) declared on a 1-channel mono Input Terminal.
+
+### How `ApogeeMicBridge` Solves It
+Instead of writing an unsigned kernel driver (`.sys`), `ApogeeMicBridge` uses
+**100% Microsoft-signed drivers**:
+
+```
+Apogee MiC (PID_000B, REV_0202)          Apogee MiC 96k (PID_001B, REV_0201)
+   │  UAC 1.0 Isochronous IN (EP 0x82)       │  UAC 1.0 Isochronous IN (EP 0x82)
+   │  24-bit / 48 kHz in 4-byte slots        │  24-bit / 96 kHz in 4-byte slots
+   ▼                                         ▼
+WinUSB.sys (built-in Microsoft-signed driver, bound via Zadig)
+   │  WinUsb_ReadIsochPipeAsap (6 × 8 ms overlapped queue, MMCSS "Pro Audio")
+   ▼
+ApogeeMicBridge.exe (User-Mode Tray App)
+   │  • Runtime format detection (rate × subframe width, lane-statistics
+   │    MSB/LSB alignment decision for 24-in-32)
+   │  • Unpacks 24-bit MSB-aligned samples → float32
+   │  • Suppresses 15 ms startup 0xFF burst (click-free start)
+   │  • 7-tap linear-phase anti-aliasing FIR LPF (only for 96 kHz → <80 kHz)
+   │  • PI-controlled adaptive resampler (eliminates clock drift)
+   │  • Optional +6 / +12 dB digital boost + soft tanh limiter
+   ▼
+VB-CABLE Input (WASAPI Event-Driven Render, ~20 ms latency)
+   │
+   ▼
+VB-CABLE Output  ──►  Standard Windows Microphone (Sound Recorder, Discord, OBS, Zoom, DAWs)
+```
+
+For full low-level USB descriptor bytes and DSP details, see
+[docs/TECHNICAL.md](docs/TECHNICAL.md).
+
+---
+
+## Features
+
+- **No kernel driver / no Test Signing**: Secure Boot, HVCI, and game
+  anti-cheats remain completely untouched.
+- **Dual-device support**: Detects native **48 kHz (original MiC)** or
+  **96 kHz (MiC 96k)** at runtime and decodes 2/3/4-byte subframes
+  (4-byte preferred, since 192 bytes/ms is ambiguous between 48 kHz/4B
+  and 96 kHz/2B; the original MiC ignores a 96 kHz `SET_CUR` and keeps
+  emitting 48 kHz).
+- **Click-free & reliable**: Suppresses the hardware's startup `0xFF` burst
+  and cleanly restores Alt Setting 0 on pause/exit (turning the MiC LED back
+  from green to blue).
+- **Auto-reconnect**: Unplugging/replugging the USB cable (or swapping
+  between devices) automatically resumes streaming.
+- **System Tray UI**:
+  - Circular Apogee icon with live status indicator dot (**green** = live
+    streaming, **orange** = waiting/reconnecting, **gray** = paused)
+  - Live peak level readout (`dBFS`) in tray tooltip & menu
+  - **Pause / Resume** (double-click tray icon or right-click menu)
+  - **Digital Gain** (`0 dB`, `+6 dB`, `+12 dB` with soft limiter)
+  - **Start with Windows** one-click toggle (`HKCU\...\Run`)
+  - Single-instance protection & diagnostic log
+    (`%LocalAppData%\ApogeeMicBridge\bridge.log`)
+- **Zero external dependencies**: Single self-contained `ApogeeMicBridge.exe`,
+  compiles with the `.NET Framework 4.x` compiler already built into Windows.
+
+---
+
+## Setup Guide (5 Minutes)
+
+### Step 1: Verify Your MiC
+1. Plug in your Apogee MiC.
+2. Open **Device Manager** → **Sound, video and game controllers** → right-click
+   the MiC → **Properties** → **Details** tab → select **Hardware Ids**.
+3. Original MiC: `USB\VID_0C60&PID_000B&REV_0202`. MiC 96k:
+   `USB\VID_0C60&PID_001B&REV_0201`. Either is supported by this build.
+
+### Step 2: Bind `WinUSB` to the MiC with Zadig
+1. Download and run **[Zadig](https://zadig.akeo.ie/)**.
+2. In **Options**:
+   - Check **List All Devices**
+   - Uncheck **Ignore Hubs or Composite Parents**
+3. Select the **MiC (Composite Parent)** entry.
+   - Verify **USB ID** is **`0C60`** / **`000B`** (original MiC) or **`001B`**
+     (MiC 96k), current driver: `usbccgp`.
+   - *Warning: Do NOT select `0C60` / `002A` if you also own an Apogee Symphony
+     Desktop.*
+4. Ensure the target driver on the right is **`WinUSB`** and click
+   **Replace Driver**.
+
+### Step 3: Install VB-CABLE Virtual Audio Device
+1. Download **[VB-CABLE](https://vb-audio.com/Cable/)** and extract the ZIP
+   archive.
+2. Right-click **`VBCABLE_Setup_x64.exe`** → **Run as administrator** →
+   click **Install Driver**.
+3. Reboot Windows if prompted.
+4. *(Important)* After rebooting, confirm your Windows default **Output
+   (Playback)** device is still your real speakers/interface (not `CABLE
+   Input`).
+
+### Step 4: Run `ApogeeMicBridge.exe`
+1. Use the prebuilt **`ApogeeMicBridge.exe`** in this folder (or build it
+   yourself using `build.ps1`).
+2. Double-click **`ApogeeMicBridge.exe`**.
+   - The Apogee icon appears in the system tray with a **green** status dot.
+   - The physical LED on your Apogee MiC turns **green**.
+3. In **Sound Recorder**, **Discord**, **OBS**, **Zoom**, or **Windows Sound
+   Settings**, select **`CABLE Output (VB-Audio Virtual Cable)`** as your
+   microphone.
+4. *(Optional)* Right-click the tray icon and enable **Start with Windows**.
+
+### Step 5 (Optional): Customize the Windows Microphone Name & Icon
+Want `CABLE Output` to look like a native Apogee microphone everywhere in
+Windows?
+1. Press `Win + R`, type `mmsys.cpl`, and press **Enter**.
+2. Go to the **Recording** tab, right-click **`CABLE Output`** →
+   **Set as Default Device**.
+3. Double-click **`CABLE Output`** → **General** tab:
+   - Rename it to **`Apogee MiC`**.
+   - Click **Change Icon** → **Browse** → select
+     **`assets/apogee_mic_round.ico`** (circular transparent Apogee logo)
+     or **`assets/apogee_mic.ico`** (squircle version).
+
+---
+
+## Building from Source
+
+No Visual Studio or .NET SDK installation is required — Windows includes the
+`.NET Framework 4.x` C# compiler (`csc.exe`).
+
+```powershell
+# Build ApogeeMicBridge.exe
+.\build.ps1
+
+# Also build the standalone WAV diagnostic capture tool (tools\ApogeeMicPoc.exe)
+.\build.ps1 -IncludePoc
+```
+
+### CLI Self-Test Mode
+`ApogeeMicBridge` supports a console self-test mode (`/target:winexe`
+still accepts command-line arguments, so the prebuilt exe can be used
+directly):
+```powershell
+.\ApogeeMicBridge.exe --selftest 4
+```
+
+---
+
+## Project Structure
+
+```
+.
+├── ApogeeMicBridge.cs          # Complete WinUSB + DSP + WASAPI + System Tray application
+├── build.ps1                   # Zero-dependency Windows build script (csc.exe)
+├── assets/
+│   ├── apogee_mic_round.ico    # Multi-size (16–256px) circular transparent Apogee icon
+│   ├── apogee_mic_round.png    # 512×512 circular master asset (embedded into .exe)
+│   └── apogee_mic.ico          # Multi-size (16–256px) rounded-square Apogee icon
+├── docs/
+│   └── TECHNICAL.md            # USB descriptor hex dump, bug analysis & DSP architecture
+├── tools/
+│   ├── ApogeeMicPoc.cs         # Minimal WinUSB → WAV capture PoC tool
+│   ├── CableRecord.cs          # WASAPI capture tool (RMS report + WAV) for acceptance tests
+│   ├── CableVerify.cs          # CABLE Output mix-format / RMS probe
+│   ├── MicRawDump.cs           # One-shot WinUSB diagnostic (packet dump + lane stats)
+│   ├── run-poc.bat             # Build + run ApogeeMicPoc, save log to poc-result.txt
+│   └── analyze-wav.ps1         # RMS/peak/lane analysis for a 16/24-bit WAV
+├── NOTICE.md                   # Upstream attribution (CitizenYolo, MIT)
+├── LICENSE                     # MIT License
+└── README.md
+```
+
+---
+
+## Rolling Back / Uninstalling
+
+Everything is 100% reversible:
+1. Right-click the tray icon → uncheck **Start with Windows** → **Exit**.
+2. Open **Device Manager** → **Universal Serial Bus devices** → right-click
+   the MiC → **Uninstall device** (check *"Attempt to remove the driver for
+   this device"*).
+3. Unplug and replug the MiC to restore default Windows enumeration.
+4. Optionally uninstall VB-CABLE by running `VBCABLE_Setup_x64.exe` as
+   administrator → **Remove Driver**.
+
+---
+
+## Troubleshooting
+
+- **Tray icon stays orange (`busy / needs replug`):** Unplug and replug the
+  MiC USB cable for 2 seconds; `ApogeeMicBridge` will reconnect automatically.
+- **No sound in recording apps:** Check that your app is recording from
+  **`CABLE Output (VB-Audio Virtual Cable)`** (not `CABLE Input`, and not the
+  old broken `MiC` entry if any).
+- **Input level too quiet:** Turn up the physical gain wheel on the side of
+  the MiC (keep the LED green, avoid red clipping), or right-click the tray
+  icon → **Digital Gain** → `+6 dB` / `+12 dB`.
+- **Audio dropouts on a crowded USB hub:** Plug the MiC directly into a
+  motherboard USB port rather than a heavily loaded Single-TT USB 2.0 hub.
+
+---
+
+## Disclaimer & License
+
+This is an independent, community-built open-source project and is not
+affiliated with or endorsed by Apogee Electronics Corp. "Apogee" and "MiC"
+are trademarks of Apogee Electronics Corp.
+
+Source code is released under the [MIT License](LICENSE). The original
+upstream project is
+[`Citizenyolo/apogee-mic-96k-windows-bridge`](https://github.com/Citizenyolo/apogee-mic-96k-windows-bridge)
+(MIT).

@@ -1,0 +1,19 @@
+# Build outputs (distributed via GitHub Releases / release zip only)
+*.exe
+*.pdb
+*.dll
+
+# Test recordings & runtime logs (recordings contain personal voice)
+*.wav
+*.log
+
+# PoC run artifacts
+tools/build_out/
+tools/poc-result.txt
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vs/
+bin/
+obj/
