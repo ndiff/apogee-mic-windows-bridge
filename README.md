@@ -110,8 +110,11 @@ For full low-level USB descriptor bytes and DSP details, see
     streaming, **orange** = waiting/reconnecting, **gray** = paused)
   - Live peak level readout (`dBFS`) in tray tooltip & menu
   - **Pause / Resume** (double-click tray icon or right-click menu)
-  - **Digital Gain** (`0 dB`, `+6 dB`, `+12 dB` with soft limiter)
-  - **Start with Windows** one-click toggle (`HKCU\...\Run`)
+   - **Digital Gain** (`0 dB`, `+6 dB`, `+12 dB` with soft limiter)
+   - **AI Noise Suppression (RNNoise)** toggle — ON by default when the target
+     output is 48 kHz; OFF / bypass automatically at other rates. Tray tooltip
+     shows `Denoise ON` / `Denoise OFF` / `Denoise N/A (48 kHz only)`.
+   - **Start with Windows** one-click toggle (`HKCU\...\Run`)
   - Single-instance protection & diagnostic log
     (`%LocalAppData%\ApogeeMicBridge\bridge.log`)
 - **Zero external dependencies**: Single self-contained `ApogeeMicBridge.exe`,
@@ -237,6 +240,9 @@ No Visual Studio or .NET SDK installation is required — Windows includes the
 
 # Also build the standalone WAV diagnostic capture tool (tools\ApogeeMicPoc.exe)
 .\build.ps1 -IncludePoc
+
+# Also build the RNNoise golden-vector unit tests (Rnnoise\TestLoader.exe)
+.\build.ps1 -IncludeTests
 ```
 
 ### CLI Self-Test Mode
@@ -245,7 +251,50 @@ still accepts command-line arguments, so the prebuilt exe can be used
 directly):
 ```powershell
 .\ApogeeMicBridge.exe --selftest 4
+
+# Denoise OFF comparison run (bypass path)
+.\ApogeeMicBridge.exe --selftest 22 --no-denoise
 ```
+
+---
+
+## AI Noise Suppression (RNNoise, optional)
+
+The single `ApogeeMicBridge.exe` embeds a faithful C# port of upstream
+[`rnnoise-research/rnnoise`](../../rnnoise-research) (Xiph RNNoise, standard
+weights `rnnoise_standard.bin`, 11,890,048 B, SHA-256 verified on load):
+FFT / pitch / band features → sparse GRU + dense DNN → spectral gain →
+overlap-add synthesis, 480 samples (10 ms) per frame.
+
+- **Enable/disable**: right-click the tray icon → **AI Noise Suppression (RNNoise)**.
+  Default ON; `--no-denoise` disables it in `--selftest` mode. Model load failure
+  degrades gracefully to the unchanged bypass path.
+- **48 kHz only**: RNNoise is frame-fixed at 48 kHz, so only the 48 kHz WASAPI
+  render target uses it; at 44.1/96 kHz the original bypass path runs untouched.
+- **Verified fidelity** (against C reference, int16-domain float32):
+  17/17 golden unit tests pass, e.g. `VAD noise` maxAbsDiff `1.269e-3`,
+  `VAD sweep` `1.421e-4`, `VAD silence` `0`, first-frame latency 10 ms.
+- **Measured live effect** (CABLE Output, controlled 20 s acoustic stimulus,
+  10 s of stationary band-limited noise at ~-29.6 dBFS):
+  denoise ON lowered the noise band by **39.35 dB** (`-29.55` → `-68.90 dBFS`),
+  0 clipped samples, 0 dropouts, `ErrPkts=0`.
+- **CPU cost**: ~1.53–1.58 ms/frame offline; 10 s live `--selftest` measured
+  **16.56 % of one logical core** (1.04 % of a 16-CPU system) with ON vs
+  **1.51 % of one core** with OFF (independent `GetProcessTimes` probe:
+  ON 17.25 % / OFF 1.34 %). Within the 3 ms/frame design budget, but
+  *not* ≤ 5 % of a single core.
+- **Honest caveat**: this RNNoise model is aggressive. On the upstream golden
+  `noise.pcm` (speech + noise at -10.77 dBFS), the C reference itself attenuates
+  overall RMS by **58.87 dB** and its VAD exceeds 0.5 on only 3/200 frames.
+  In the live speaker test, a real-speech segment was attenuated ~32 dB as well.
+  For uncompromising studio vocal quality, keep **AI Noise Suppression OFF**;
+  use ON for noisy environments / calls where suppression matters more than
+  preserving every quiet syllable.
+
+For the full design, ADRs and evidence, see
+[`docs/RNNOISE-DESIGN.md`](docs/RNNOISE-DESIGN.md),
+[`loop/DECISIONS.md`](loop/DECISIONS.md) and
+[`FINAL-REPORT.md`](FINAL-REPORT.md).
 
 ---
 
@@ -254,20 +303,27 @@ directly):
 ```
 .
 ├── ApogeeMicBridge.cs          # Complete WinUSB + DSP + WASAPI + System Tray application
+├── Rnnoise/                    # Faithful C# RNNoise port + embedded weights blob
 ├── build.ps1                   # Zero-dependency Windows build script (csc.exe)
 ├── assets/
 │   ├── apogee_mic_round.ico    # Multi-size (16–256px) circular transparent Apogee icon
 │   ├── apogee_mic_round.png    # 512×512 circular master asset (embedded into .exe)
 │   └── apogee_mic.ico          # Multi-size (16–256px) rounded-square Apogee icon
 ├── docs/
-│   └── TECHNICAL.md            # USB descriptor hex dump, bug analysis & DSP architecture
+│   ├── TECHNICAL.md            # USB descriptor hex dump, bug analysis & DSP architecture
+│   └── RNNOISE-DESIGN.md       # RNNoise C→C# port design, milestones & test plan
 ├── tools/
 │   ├── ApogeeMicPoc.cs         # Minimal WinUSB → WAV capture PoC tool
 │   ├── CableRecord.cs          # WASAPI capture tool (RMS report + WAV) for acceptance tests
 │   ├── CableVerify.cs          # CABLE Output mix-format / RMS probe
 │   ├── MicRawDump.cs           # One-shot WinUSB diagnostic (packet dump + lane stats)
 │   ├── run-poc.bat             # Build + run ApogeeMicPoc, save log to poc-result.txt
-│   └── analyze-wav.ps1         # RMS/peak/lane analysis for a 16/24-bit WAV
+│   ├── analyze-wav.ps1         # RMS/peak/lane analysis for a 16/24-bit WAV
+│   ├── make_stimulus.py        # Controlled acoustic stimulus (silence/noise/tone/speech)
+│   ├── analyze_live.py         # Live OFF/ON WAV comparison metrics
+│   ├── run_live_compare.ps1    # Full live A/B capture + analysis driver
+│   ├── run_selftest.ps1        # 10 s / N s selftest with accurate CPU measurement
+│   └── cpu_probe.py            # Independent GetProcessTimes CPU cross-check
 ├── NOTICE.md                   # Upstream attribution (CitizenYolo, MIT)
 ├── LICENSE                     # MIT License
 └── README.md

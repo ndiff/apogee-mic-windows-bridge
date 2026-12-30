@@ -28,13 +28,17 @@ def main():
     t0 = time.perf_counter()
     p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     samples = []
+    last = None
     while p.poll() is None:
         c = cpu_ms(p.pid)
         if c is not None:
             samples.append((time.perf_counter() - t0, c))
+            last = c
         time.sleep(0.5)
     wall = time.perf_counter() - t0
     end = cpu_ms(p.pid)
+    if end is None:
+        end = last or 0.0
     print(f"pid={p.pid} wall={wall:.2f}s cpu_ms={end:.1f} pct_one_core={100*end/(wall*1000):.2f}% "
           f"samples={len(samples)} last_samples={samples[-3:]}")
 

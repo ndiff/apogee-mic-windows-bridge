@@ -51,3 +51,10 @@ int16 域对 golden 参考：`noise` maxAbsDiff=2 LSB / SNR=33.16 dB；`sweep` m
   - 16-bit PCM 输出直接对 int16 标度的 `mono[f]` 四舍五入并钳位到 `[-32767,32767]`。
 - 复测：同一受控声学激励下宽带噪声段（4–11 s）由 `-28.08 dBFS` 降至 `-61.58 dBFS`，降噪 **33.50 dB**；0 clipping，`ErrPkts=0`，`GoodPkts` 持续增长，3428 个降噪帧 / 22 s。纯稳态单音被 attenuate 18.59 dB 属 RNNoise 对稳态音的预期行为（非语音）；语音/噪声黄金向量 VAD 最大 0.820/0.942、静音 0.000，证明语音段 VAD 正常。
 - 教训：离线 golden 使用 int16 PCM 输入，掩盖了实时支路与 `_ring` 的标度约定差异；今后任何插入 DSP 的实时支路都必须做「同一段现场输入离线 vs 实时」对比（本次即 `loop/evidence/m5-off.pcm` 离线 C 参考对照）。
+
+## ADR-005: CPU 测量修正与 RNNoise 模型激进度说明（M5-2）
+
+- 日期：2026-12-30，M5-2 独立审查（Glimmer v2）后修复。
+- CPU 测量：`tools/run_selftest.ps1` 原先在 `$p.WaitForExit()` 后直接读取 `$p.TotalProcessorTime`，未调用 `$p.Refresh()`，导致只读到进程创建时的接近 0 值（误报 ON 2.55% 单核 / ≤5% 达标）。修正后 10 s 现场实测：ON 1703.1 ms / 10.28 s = **16.56% 单核（16 核系统 1.04%）**，OFF 156.2 ms / 10.34 s = **1.51% 单核**；独立 `tools/cpu_probe.py`（ctypes `GetProcessTimes`）交叉验证 ON 17.25% / OFF 1.34%（`loop/evidence/cpu-probe.txt`，另一次测得 18.32% / 1.78%）。结论：满足 3 ms/帧预算，但不满足「≤5% 单核」的过严初版目标，文档已按实测更正。
+- 语音衰减说明：20 s 现场激励（含上游 `noise.pcm` 真语音段）中，ON 相对 OFF 将稳态宽带噪声降低 39.35 dB、纯音降低 23.89 dB、语音段降低 32.48 dB。离线复算 C 参考自身对 `noise.pcm`（-10.77 dBFS）即衰减 58.87 dB、VAD>0.5 仅 3/200 帧，说明该激进抑制是**上游模型固有特性**而非 C# 移植缺陷；已在 README 明确标注「录音/音乐场景建议关闭 AI 降噪」。
+- 其他修复：`ClampF` 辅助函数、int16 输出钳位、非 48 kHz / 模型缺失 / 开关切换时的旁路保护、`DenoiseStage.Reset()` 清空输入与 FIFO、渲染循环 denoise 分支异常隔离、`Start()` 重置帧计数；13 项策略测试与 45 条旁路语句逐位一致复验通过。
