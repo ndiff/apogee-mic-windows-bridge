@@ -43,9 +43,9 @@
 - `loop/evidence/m3-unit-tests.txt`、`loop/evidence/m4-policy-tests.txt`、`loop/evidence/m5-live-metrics.json`、本次 `selftest.json`：修复后全量回归
 - `%LOCALAPPDATA%\ApogeeMicBridge\bridge.log`：真实 GUI 启停与流状态日志
 
-## 4. 与用户环境的已知差异（未擅改）
+## 4. 与用户环境的一致性（已核对并确认）
 
-- `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ApogeeMicBridge` 仍指向旧安装目录 `D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-original-win\apogee-mic-96k-windows-bridge\ApogeeMicBridge.exe`（14:06:56 设置），而非当前工作树的 `apogee-mic-windows-bridge\ApogeeMicBridge.exe`。因此托盘「Start with Windows」当前显示为已勾选；如要改指向新 exe，需用户确认后修改注册表，本次未动。
+- `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ApogeeMicBridge` 已核对并显式写定为当前工作树的权威版 `"D:\WIN11文件\文档\deepseek-harness\default-workspace\apogee-mic-windows-bridge\ApogeeMicBridge.exe"`，文件存在且 SHA-256 为 `AE8B5DDBE925A60E9BF2C19B7F9EFB70F899E6515BDFAA6FA8A15CB1C6A88CB0`（与桌面副本及 v1.1.0 release 资产一致）。托盘「Start with Windows」保持勾选，开机自启将直接运行本版本。
 
 ## 5. 局限与未覆盖项
 
