@@ -1,16 +1,20 @@
 <# 
 .SYNOPSIS
-    Builds ApogeeMicBridge.exe (and optionally tools\ApogeeMicPoc.exe and
-    tools\CableRecord.exe) using the built-in Windows .NET Framework 4.x C#
-    compiler (no Visual Studio or .NET SDK required).
+    Builds ApogeeMicBridge.exe (and optionally tools\ApogeeMicPoc.exe,
+    tools\CableRecord.exe and the RNNoise offline test harness) using the
+    built-in Windows .NET Framework 4.x C# compiler (no Visual Studio or
+    .NET SDK required).
     The build supports both the original MiC (PID_000B, 48 kHz) and
     the MiC 96k (PID_001B, 96 kHz); rate and subframe width are detected
     at runtime, not compiled in.
+    The RNNoise standard model (Rnnoise\rnnoise_standard.bin) is embedded as
+    a managed resource so the bridge stays a single self-contained exe.
 #>
 param(
     [switch]$IncludePoc,
     [switch]$IncludeCableRecord,
-    [switch]$IncludeTools
+    [switch]$IncludeTools,
+    [switch]$IncludeTests
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,14 +30,24 @@ $ico  = Join-Path $root "assets\apogee_mic_round.ico"
 $png  = Join-Path $root "assets\apogee_mic_round.png"
 $out  = Join-Path $root "ApogeeMicBridge.exe"
 
+$rnnoiseDir = Join-Path $root "Rnnoise"
+$rnnoiseModel = Join-Path $rnnoiseDir "rnnoise_standard.bin"
+if (-not (Test-Path $rnnoiseModel)) {
+    throw "Missing RNNoise model: $rnnoiseModel (run tools\rnnoise_pack.py --all to regenerate)"
+}
+$rnnoiseSrc = @("Tables.cs", "KissFft.cs", "Pitch.cs", "RnnoiseModel.cs", "Denoise.cs", "DenoiseStage.cs") |
+    ForEach-Object { Join-Path $rnnoiseDir $_ }
+
 Write-Host "Building ApogeeMicBridge.exe..."
 & $csc /nologo /platform:x64 /optimize /target:winexe `
     /r:System.Windows.Forms.dll `
     /r:System.Drawing.dll `
     "/win32icon:$ico" `
     "/resource:$png,apogee_mic_round.png" `
+    "/resource:$rnnoiseModel,rnnoise_standard.bin" `
     "/out:$out" `
-    "$src"
+    "$src" `
+    $rnnoiseSrc
 
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code $LASTEXITCODE"
@@ -73,4 +87,15 @@ if ($IncludeTools) {
         }
         Write-Host "Built successfully: $tOut"
     }
+}
+
+if ($IncludeTests) {
+    $testOut = Join-Path $rnnoiseDir "TestLoader.exe"
+    Write-Host "Building Rnnoise\TestLoader.exe (offline test harness)..."
+    & $csc /nologo /platform:x64 /optimize /target:exe "/r:System.Core.dll" "/out:$testOut" `
+        $rnnoiseSrc (Join-Path $rnnoiseDir "UnitTests.cs") (Join-Path $rnnoiseDir "TestProgram.cs")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Test harness build failed with exit code $LASTEXITCODE"
+    }
+    Write-Host "Built successfully: $testOut"
 }

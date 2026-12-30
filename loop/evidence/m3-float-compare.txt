@@ -1,0 +1,6 @@
+noise    vs ref (original, rcp approx)         maxAbsErr=1.13817 (frame 195)  SNR=40.34 dB  errRMS=0.1054 refRMS=10.97  samples>1e-4=95390  first=491  VADmax=0.00126903
+noise    vs ref_exact (diagnostic, exact div)  maxAbsErr=0.00124884 (frame 16)  SNR=99.73 dB  errRMS=0.0001135 refRMS=11  samples>1e-4=23146  first=876  VADmax=1.49012e-06
+sweep    vs ref (original, rcp approx)         maxAbsErr=1.34523 (frame 29)  SNR=71.00 dB  errRMS=0.2012 refRMS=713.4  samples>1e-4=85634  first=487  VADmax=0.000142112
+sweep    vs ref_exact (diagnostic, exact div)  maxAbsErr=0.111389 (frame 8)  SNR=99.64 dB  errRMS=0.007437 refRMS=713.4  samples>1e-4=61180  first=528  VADmax=1.51992e-05
+silence  vs ref (original, rcp approx)         maxAbsErr=0 (frame -1)  SNR=inf dB  errRMS=0 refRMS=0  samples>1e-4=0  first=-1  VADmax=0
+silence  vs ref_exact (diagnostic, exact div)  maxAbsErr=0 (frame -1)  SNR=inf dB  errRMS=0 refRMS=0  samples>1e-4=0  first=-1  VADmax=0
