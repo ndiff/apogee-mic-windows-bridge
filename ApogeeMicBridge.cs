@@ -384,6 +384,7 @@ namespace ApogeeMicBridge
         // the menu thread only flips the volatile flag / reads the model).
         private readonly RnnoiseModel _denoiseModel;
         private volatile bool _denoiseEnabled = true;
+        private long _denoiseFrames;
         private long _goodPackets;
         private long _errPackets;
 
@@ -405,6 +406,7 @@ namespace ApogeeMicBridge
         public long ErrorPackets { get { return Interlocked.Read(ref _errPackets); } }
         public bool DenoiseAvailable { get { return _denoiseModel != null; } }
         public bool DenoiseEnabled { get { return _denoiseEnabled; } set { _denoiseEnabled = value; } }
+        public long DenoiseFrames { get { return Interlocked.Read(ref _denoiseFrames); } }
         public bool DenoiseActive { get { return _denoiseEnabled && _denoiseModel != null && _targetSampleRate == 48000; } }
         public string DenoiseStatusText
         {
@@ -1235,6 +1237,7 @@ namespace ApogeeMicBridge
                                         }
                                     }
                                     stage.ProcessFrame();
+                                    Interlocked.Increment(ref _denoiseFrames);
                                 }
                                 stage.Read(mono, 0, (int)framesToWrite);
                                 if (isFloat && outBits == 32)
@@ -1641,8 +1644,8 @@ namespace ApogeeMicBridge
                     for (int i = 0; i < sec * 4; i++)
                     {
                         Thread.Sleep(250);
-                        Console.WriteLine(string.Format("[{0:F2}s] State={1} | GoodPkts={2} ErrPkts={3} | Peak={4:F1} dBFS | {5} | {6}",
-                            (i + 1) * 0.25, eng.State, eng.GoodPackets, eng.ErrorPackets, eng.PeakDb, eng.StatusDetail, eng.DenoiseStatusText));
+                        Console.WriteLine(string.Format("[{0:F2}s] State={1} | GoodPkts={2} ErrPkts={3} | Peak={4:F1} dBFS | {5} | {6} | DenoiseFrames={7}",
+                            (i + 1) * 0.25, eng.State, eng.GoodPackets, eng.ErrorPackets, eng.PeakDb, eng.StatusDetail, eng.DenoiseStatusText, eng.DenoiseFrames));
                     }
                     eng.Stop();
                 }

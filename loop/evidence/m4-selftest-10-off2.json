@@ -1,0 +1,14 @@
+{
+    "seconds_requested":  10,
+    "wall_seconds":  10.29,
+    "exit_code":  0,
+    "cpu_ms_total":  187.5,
+    "cpu_percent_of_one_core":  1.82,
+    "cpu_percent_of_system":  0.11,
+    "logical_cpus":  16,
+    "denoise_status":  "OFF",
+    "good_packets":  10192,
+    "error_packets":  0,
+    "error_like_lines":  0,
+    "log":  "m4-selftest-10-off2.txt"
+}

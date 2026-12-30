@@ -98,4 +98,15 @@ if ($IncludeTests) {
         throw "Test harness build failed with exit code $LASTEXITCODE"
     }
     Write-Host "Built successfully: $testOut"
+
+    $policyOut = Join-Path $root "tools\BridgePolicyTest.exe"
+    Write-Host "Building tools\BridgePolicyTest.exe (offline M4 policy test)..."
+    & $csc /nologo /platform:x64 /optimize /target:exe /main:BridgePolicyTest.Program `
+        "/r:System.Windows.Forms.dll" "/r:System.Drawing.dll" `
+        "/resource:$rnnoiseModel,rnnoise_standard.bin" `
+        "/out:$policyOut" "$src" $rnnoiseSrc (Join-Path $root "tools\BridgePolicyTest.cs")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Policy test build failed with exit code $LASTEXITCODE"
+    }
+    Write-Host "Built successfully: $policyOut"
 }
