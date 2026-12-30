@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Rnnoise;
 
 namespace ApogeeMicBridge
 {
@@ -379,6 +380,10 @@ namespace ApogeeMicBridge
         private volatile string _cableName = "CABLE Input";
         private volatile BridgeState _state = BridgeState.Stopped;
         private volatile string _statusDetail = "Stopped";
+        // RNNoise AI noise suppression (render thread only touches the stage;
+        // the menu thread only flips the volatile flag / reads the model).
+        private readonly RnnoiseModel _denoiseModel;
+        private volatile bool _denoiseEnabled = true;
         private long _goodPackets;
         private long _errPackets;
 
@@ -398,6 +403,18 @@ namespace ApogeeMicBridge
         public int MicSampleRate { get { return _micSampleRate; } }
         public long GoodPackets { get { return Interlocked.Read(ref _goodPackets); } }
         public long ErrorPackets { get { return Interlocked.Read(ref _errPackets); } }
+        public bool DenoiseAvailable { get { return _denoiseModel != null; } }
+        public bool DenoiseEnabled { get { return _denoiseEnabled; } set { _denoiseEnabled = value; } }
+        public bool DenoiseActive { get { return _denoiseEnabled && _denoiseModel != null && _targetSampleRate == 48000; } }
+        public string DenoiseStatusText
+        {
+            get
+            {
+                if (_denoiseModel == null) return "Denoise N/A (model unavailable)";
+                if (_targetSampleRate != 48000) return "Denoise N/A (48 kHz only)";
+                return _denoiseEnabled ? "Denoise ON" : "Denoise OFF";
+            }
+        }
 
         public float GainDb
         {
@@ -408,6 +425,16 @@ namespace ApogeeMicBridge
         public AudioBridgeEngine(Action<string> logger)
         {
             _log = logger ?? (s => { });
+            try
+            {
+                _denoiseModel = RnnoiseModel.LoadFromResource("rnnoise_standard.bin");
+                _log("Denoise model loaded: standard (" + _denoiseModel.ArrayCount + " arrays)");
+            }
+            catch (Exception ex)
+            {
+                _denoiseModel = null;
+                _log("Denoise model load failed, running bypass only: " + ex.Message);
+            }
         }
 
         public void Start()
@@ -1098,6 +1125,13 @@ namespace ApogeeMicBridge
                         float[] outFloats = new float[bufFrames * outCh];
                         short[] outPcm16 = new short[bufFrames * outCh];
                         bool primed = false;
+                        // RNNoise is only used when the output mix rate is exactly 48 kHz;
+                        // otherwise the original bypass path runs untouched.
+                        bool denoiseSupported = (outRate == 48000);
+                        DenoiseStage stage = denoiseSupported && _denoiseModel != null
+                            ? new DenoiseStage(_denoiseModel) : null;
+                        float[] mono = new float[bufFrames];
+                        bool lastDenoise = false;
 
                         while (_running)
                         {
@@ -1128,6 +1162,7 @@ namespace ApogeeMicBridge
                             if (!_micActive || (!primed && avail < (int)TARGET_FILL))
                             {
                                 renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
+                                if (stage != null) stage.Reset();
                                 if (!_micActive)
                                 {
                                     primed = false;
@@ -1148,6 +1183,7 @@ namespace ApogeeMicBridge
                                 avail = _ring.Available;
                                 phase = 0.0;
                                 integral = 0.0;
+                                if (stage != null) stage.Reset();
                             }
 
                             // Smooth PI clock-drift controller (keeps buffer centered around TARGET_FILL)
@@ -1157,6 +1193,80 @@ namespace ApogeeMicBridge
                             adjust = Math.Max(0.995, Math.Min(1.005, adjust));
                             double step = baseRatio * adjust;
 
+                            bool denoiseNow = _denoiseEnabled && stage != null;
+                            if (denoiseNow != lastDenoise)
+                            {
+                                // Toggle (or first use) resets the denoiser state and output FIFO.
+                                stage.Reset();
+                                lastDenoise = denoiseNow;
+                            }
+
+                            if (denoiseNow)
+                            {
+                                // ── RNNoise branch: resample into 480-sample frames, denoise, drain FIFO ──
+                                int toGenerate = (int)framesToWrite - stage.Available;
+                                int chunks = toGenerate > 0 ? (toGenerate + DenoiseStage.FrameSize - 1) / DenoiseStage.FrameSize : 0;
+                                int neededD = (int)Math.Ceiling(chunks * DenoiseStage.FrameSize * step) + 2;
+                                if (avail < neededD)
+                                {
+                                    // Underrun: silence, re-prime and reset the denoiser (same policy as bypass)
+                                    renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
+                                    primed = false;
+                                    phase = 0.0;
+                                    stage.Reset();
+                                    continue;
+                                }
+                                for (int c = 0; c < chunks; c++)
+                                {
+                                    float[] fin = stage.InputFrame;
+                                    for (int n = 0; n < DenoiseStage.FrameSize; n++)
+                                    {
+                                        int i0 = (int)phase;
+                                        double frac = phase - i0;
+                                        float s0 = _ring.Peek(i0);
+                                        float s1 = _ring.Peek(i0 + 1);
+                                        fin[n] = (float)(s0 + (s1 - s0) * frac);
+                                        phase += step;
+                                        int adv = (int)phase;
+                                        if (adv > 0)
+                                        {
+                                            phase -= adv;
+                                            _ring.Consume(adv);
+                                        }
+                                    }
+                                    stage.ProcessFrame();
+                                }
+                                stage.Read(mono, 0, (int)framesToWrite);
+                                if (isFloat && outBits == 32)
+                                {
+                                    int idx = 0;
+                                    for (uint f = 0; f < framesToWrite; f++)
+                                    {
+                                        float val = mono[f];
+                                        for (int c = 0; c < outCh; c++) outFloats[idx++] = val;
+                                    }
+                                    Marshal.Copy(outFloats, 0, pData, (int)(framesToWrite * outCh));
+                                }
+                                else if (!isFloat && outBits == 16)
+                                {
+                                    int idx = 0;
+                                    for (uint f = 0; f < framesToWrite; f++)
+                                    {
+                                        float val = mono[f];
+                                        short s16 = (short)Math.Max(-32767, Math.Min(32767, (int)(val * 32767.0f)));
+                                        for (int c = 0; c < outCh; c++) outPcm16[idx++] = s16;
+                                    }
+                                    Marshal.Copy(outPcm16, 0, pData, (int)(framesToWrite * outCh));
+                                }
+                                else
+                                {
+                                    renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
+                                    continue;
+                                }
+                            }
+                            else
+                            {
+                            // ── original bypass path, unchanged ──
                             int needed = (int)Math.Ceiling(framesToWrite * step) + 2;
                             if (avail < needed)
                             {
@@ -1222,6 +1332,7 @@ namespace ApogeeMicBridge
                                 renderClient.ReleaseBuffer(framesToWrite, Wasapi.AUDCLNT_BUFFERFLAGS_SILENT);
                                 continue;
                             }
+                            }
 
                             renderClient.ReleaseBuffer(framesToWrite, 0);
                         }
@@ -1275,6 +1386,7 @@ namespace ApogeeMicBridge
         private readonly ToolStripMenuItem _miGain0;
         private readonly ToolStripMenuItem _miGain6;
         private readonly ToolStripMenuItem _miGain12;
+        private readonly ToolStripMenuItem _miDenoise;
         private readonly ToolStripMenuItem _miAutostart;
         private readonly System.Windows.Forms.Timer _uiTimer;
 
@@ -1305,6 +1417,11 @@ namespace ApogeeMicBridge
             _miGain6 = new ToolStripMenuItem("+6 dB", null, (s, e) => SetGain(6f));
             _miGain12 = new ToolStripMenuItem("+12 dB", null, (s, e) => SetGain(12f));
             miGain.DropDownItems.AddRange(new ToolStripItem[] { _miGain0, _miGain6, _miGain12 });
+            _miDenoise = new ToolStripMenuItem("AI Noise Suppression (RNNoise)", null, OnToggleDenoise)
+            {
+                Checked = _engine.DenoiseEnabled && _engine.DenoiseAvailable,
+                Enabled = _engine.DenoiseAvailable
+            };
 
             _miAutostart = new ToolStripMenuItem("Start with Windows", null, OnToggleAutostart) { Checked = IsAutostartEnabled() };
             var miOpenLog = new ToolStripMenuItem("Open Log", null, (s, e) => { try { Process.Start("notepad.exe", _logPath); } catch { } });
@@ -1315,6 +1432,7 @@ namespace ApogeeMicBridge
                 new ToolStripSeparator(),
                 _miToggle,
                 miGain,
+                _miDenoise,
                 new ToolStripSeparator(),
                 _miAutostart,
                 miOpenLog,
@@ -1355,6 +1473,14 @@ namespace ApogeeMicBridge
             _miGain6.Checked = Math.Abs(db - 6f) < 0.1f;
             _miGain12.Checked = Math.Abs(db - 12f) < 0.1f;
             Log("Digital gain set to +" + db + " dB");
+        }
+
+        private void OnToggleDenoise(object sender, EventArgs e)
+        {
+            bool enable = !_engine.DenoiseEnabled;
+            _engine.DenoiseEnabled = enable;
+            _miDenoise.Checked = enable && _engine.DenoiseAvailable;
+            Log(enable ? "Denoise enabled (standard model)" : "Denoise disabled");
         }
 
         private void OnToggleClick(object sender, EventArgs e)
@@ -1421,8 +1547,12 @@ namespace ApogeeMicBridge
             }
 
             string peakText = st == BridgeState.Streaming ? string.Format(" | {0:F0} dB", _engine.PeakDb) : "";
-            string menuStatus = _engine.StatusDetail + peakText;
-            _miStatus.Text = menuStatus.Length > 60 ? menuStatus.Substring(0, 60) : menuStatus;
+            string menuStatus = _engine.StatusDetail + peakText + " | " + _engine.DenoiseStatusText;
+            _miStatus.Text = menuStatus.Length > 100 ? menuStatus.Substring(0, 100) : menuStatus;
+            // Grey out the toggle when RNNoise cannot run (model missing or output mix rate != 48 kHz).
+            bool denoiseSupported = _engine.DenoiseAvailable && _engine.TargetSampleRate == 48000;
+            _miDenoise.Enabled = denoiseSupported;
+            _miDenoise.Checked = denoiseSupported && _engine.DenoiseEnabled;
 
             string tip = st == BridgeState.Streaming
                 ? string.Format("Apogee MiC LIVE ({0}k->{1}k){2}", _engine.MicSampleRate / 1000, _engine.TargetSampleRate / 1000, peakText)
@@ -1505,12 +1635,14 @@ namespace ApogeeMicBridge
                 if (args.Length >= 2) int.TryParse(args[1], out sec);
                 using (var eng = new AudioBridgeEngine(s => Console.WriteLine(s)))
                 {
+                    for (int ai = 2; ai < args.Length; ai++)
+                        if (string.Equals(args[ai], "--no-denoise", StringComparison.OrdinalIgnoreCase)) eng.DenoiseEnabled = false;
                     eng.Start();
                     for (int i = 0; i < sec * 4; i++)
                     {
                         Thread.Sleep(250);
-                        Console.WriteLine(string.Format("[{0:F2}s] State={1} | GoodPkts={2} ErrPkts={3} | Peak={4:F1} dBFS | {5}",
-                            (i + 1) * 0.25, eng.State, eng.GoodPackets, eng.ErrorPackets, eng.PeakDb, eng.StatusDetail));
+                        Console.WriteLine(string.Format("[{0:F2}s] State={1} | GoodPkts={2} ErrPkts={3} | Peak={4:F1} dBFS | {5} | {6}",
+                            (i + 1) * 0.25, eng.State, eng.GoodPackets, eng.ErrorPackets, eng.PeakDb, eng.StatusDetail, eng.DenoiseStatusText));
                     }
                     eng.Stop();
                 }
