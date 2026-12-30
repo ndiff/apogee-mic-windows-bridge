@@ -119,6 +119,56 @@ For full low-level USB descriptor bytes and DSP details, see
 
 ---
 
+## System Requirements & Prerequisites
+
+### Required Software
+
+1. **VB-CABLE Virtual Audio Device** (required)
+   - Download from https://vb-audio.com/Cable/
+   - This creates a virtual audio loopback: `CABLE Input` → `CABLE Output`
+   - The bridge writes to `CABLE Input`; recording apps read from `CABLE Output`
+   - **Why required**: Windows audio subsystem doesn't allow direct capture from
+     WinUSB isochronous endpoints without a proper audio endpoint device
+
+2. **Zadig** (required for driver binding)
+   - Download from https://zadig.akeo.ie/
+   - Binds the built-in `WinUSB.sys` driver to your MiC's USB interface
+   - **Why required**: Windows' default `usbaudio.sys` driver rejects the MiC's
+     UAC 1.0 descriptor (see "Root Cause" below)
+
+### System Requirements
+
+- **Windows 10/11 x64** (Windows 7/8 may work but untested)
+- **No kernel driver / no Test Signing mode**: Secure Boot, HVCI, and game
+  anti-cheats remain completely untouched
+- **USB port**: Direct motherboard connection recommended (avoid heavily loaded
+  Single-TT USB 2.0 hubs to prevent isochronous dropouts)
+
+### Physical Setup
+
+1. **Plug in your Apogee MiC** via USB
+2. **Check Device Manager**: Should show under "Sound, video and game controllers"
+   or "Universal Serial Bus devices" as `USB\VID_0C60&PID_000B` (original MiC) or
+   `USB\VID_0C60&PID_001B` (MiC 96k)
+3. **Physical gain wheel**: Located on the side of the MiC. Turn to suit your
+   input level (keep LED green, avoid red clipping)
+
+### Audio Routing Architecture
+
+```
+Apogee MiC (hardware)
+   ↓ USB isochronous IN (EP 0x82)
+WinUSB.sys (Microsoft-signed, bound via Zadig)
+   ↓ WinUsb_ReadIsochPipeAsap
+ApogeeMicBridge.exe (user-mode)
+   ↓ WASAPI event-driven render
+VB-CABLE Input (virtual audio device)
+   ↓ virtual loopback
+VB-CABLE Output → appears as "Microphone" in all apps
+```
+
+---
+
 ## Setup Guide (5 Minutes)
 
 ### Step 1: Verify Your MiC
