@@ -1,20 +1,23 @@
 # Loop Handoff
 
-## Iteration 0 (2026-12-30 19:39)
+## Iteration 1 (2026-12-30 19:42)
 
 ### 完成
-- 基线构建 PASS（ApogeeMicBridge.exe 110592 B）
-- 创建 feat/rnnoise 分支
-- 初始化 loop/ 目录结构：STATE.md、BACKLOG.md、HANDOFF.md、evidence/、reviews/
-- 16 个任务写入 BACKLOG.md（M0-1 到 M6-2）
+- M0-1: C 参考构建成功（zig cc 0.17.1）
+- 生成参考二进制：rnnoise_demo.exe (15 MB)、dump_weights_blob.exe (14.9 MB)、weights_blob.bin (14.8 MB)
+- 生成测试向量：silence.pcm、sweep.pcm、noise.pcm（48kHz, 16-bit mono, 2s）
+- 计算 SHA-256 哈希并保存到 reference/testdata/SHA256SUMS.txt
+- 证据保存到 loop/evidence/1-M0-1.log
+- 提交 b6546b3
 
 ### 下一步
-- 从 M0-1 开始：获取 C 参考构建（zig cc 优先，MSYS2 备选）
-- M0-1 是最大外部风险，应最先尝试
+- M0-2: 准备黄金向量（含噪语音、纯噪声、静音、扫频）并记录哈希
+- M0-2 的测试向量已在 M0-1 中生成，需要验证完整性并记录到 BACKLOG
 
 ### 遗留风险
-- 本机无 gcc/clang/cl，C 参考构建是最大阻塞点
-- 若 zig cc 不可用，需尝试 MSYS2/w64devkit 或其他方案
+- 测试向量目前只有合成信号（静音、扫频、白噪声），缺少真实语音样本
+- weights_blob.bin 是 14.8 MB（标准模型），比预期的 3.4 MB 大（可能包含调试浮点数组）
 
 ### 证据
-- 基线构建输出：loop/evidence/0-baseline.log（待生成）
+- loop/evidence/1-M0-1.log
+- reference/testdata/SHA256SUMS.txt
